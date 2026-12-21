@@ -274,13 +274,19 @@ def extract(img: np.ndarray, ocr: OCRResult | None, client: VLMClient | None = N
     client = client or VLMClient()
     prompt = build_prompt(ocr)
     t = time.perf_counter()
-    reply = client.ask([img], prompt, system=SYSTEM, model=model, max_tokens=12000, max_side=2048)
+    budget = getattr(client, "ask_budget_s", 90.0)
+    deadline = time.monotonic() + budget
+    reply = client.ask([img], prompt, system=SYSTEM, model=model, max_tokens=12000, max_side=2048,
+                       deadline=deadline)
     try:
         data = parse_json(reply.text)
     except ValueError:
-        # one repair attempt: ask the model to re-emit valid JSON only
+        if time.monotonic() + 1.0 >= deadline:
+            raise
+        # one repair attempt sharing the same wall-clock budget: ask the model to re-emit valid JSON only
         reply = client.ask([img], prompt + "\n\nYour previous reply was not valid JSON. "
-                           "Return ONLY the JSON object.", system=SYSTEM, model=model, max_tokens=12000)
+                           "Return ONLY the JSON object.", system=SYSTEM, model=model, max_tokens=12000,
+                           deadline=deadline)
         data = parse_json(reply.text)
     if not isinstance(data, dict):
         raise ValueError("Model did not return a JSON object")

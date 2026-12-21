@@ -213,10 +213,11 @@ READY_CARD_CSS = """
 .lp-head { display:flex; align-items:center; gap:10px; height:22px; }
 .lp-card .lp-title { font-size:15px !important; font-weight:600; color:#F5F5F7 !important; letter-spacing:-0.01em;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:1; min-width:0; }
-.lp-time { flex:none; width:52px; text-align:right; font-size:13px; color:#AEAEB2; font-variant-numeric:tabular-nums; }
+.lp-time { flex:none; min-width:52px; white-space:nowrap; text-align:right; font-size:13px; color:#AEAEB2; font-variant-numeric:tabular-nums; }
 .lp-card .lp-name { font-size:12.5px !important; color:#8E8E93 !important; margin:3px 0 14px !important; height:18px;
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .lp-pulse { width:9px; height:9px; border-radius:50%; background:#F5F5F7; flex:none; box-shadow:0 0 0 4px rgba(245,245,247,.12); }
+.lp-retrying .lp-pulse { background:#FF9F0A; box-shadow:0 0 0 4px rgba(255,159,10,.15); }
 .lp-completed .lp-pulse { background:#30D158; box-shadow:0 0 0 4px rgba(48,209,88,.15); }
 .lp-failed .lp-pulse { background:#FF6B6B; box-shadow:0 0 0 4px rgba(255,107,107,.15); }
 .lp-steps { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:6px; margin:0 0 12px; }

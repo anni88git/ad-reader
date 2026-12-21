@@ -211,7 +211,7 @@ def test_outage_retries_with_backoff_then_resumes_without_repeating_extraction(e
     api = FakeAPI({("A", 0): ["ok", HTTPErr(503)], ("A", 1): [HTTPErr(503)], "B": [HTTPErr(503)]})
     jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
     j = jobs.process_next("w", client_factory=_factory(api, provs()))
-    assert j["status"] == "retrying" and j["next_attempt_at"] > time.time() + 20
+    assert j["status"] == "retrying" and j["next_attempt_at"] > time.time() + jobs.BACKOFF_S[0] - 3
     assert j["error_kind"] == "all_providers_failed"
     assert (jobs.job_dir(jid) / "raw.json").exists() and not (jobs.job_dir(jid) / "record.json").exists()
     extract_calls = sum(1 for c in api.calls if "extractor" in c[2])
@@ -268,3 +268,269 @@ def test_unreadable_image_fails_permanently_but_is_kept(env):
     jid = jobs.enqueue(b"not an image", "bad.png", {})
     j = jobs.process_next("w", client_factory=_factory(FakeAPI({}), provs()))
     assert j["status"] == "failed" and j["error_kind"] == "error" and jobs.job_dir(jid).exists()
+
+
+# ------------------------------------------------------------------ phase 2 hardening tests
+class DetailedHTTPErr(Exception):
+    def __init__(self, code, message, body=None, headers=None):
+        super().__init__(message)
+        self.status_code = code
+        self.body = body
+        self.response = SimpleNamespace(
+            text=json.dumps(body) if isinstance(body, (dict, list)) else (body or ""),
+            headers=headers or {},
+        )
+
+
+def _single_prov(with_backup=False):
+    return [Provider(name="A", base_url="https://a", api_key_env="KEY_A",
+                     backup_key_env="KEY_A2" if with_backup else None,
+                     model="a-extractor", verifier_model="a-verifier", validated=True)]
+
+
+def test_timeout_config_defaults_and_clamps_to_45_60(env, monkeypatch):
+    monkeypatch.delenv("VLM_TIMEOUT_S", raising=False)
+    c = VLMClient(providers=_single_prov())
+    assert c.timeout_s == 50.0
+    assert (c.http_timeout.connect, c.http_timeout.read, c.http_timeout.write, c.http_timeout.pool) == (
+        10.0, 50.0, 15.0, 10.0)
+
+    monkeypatch.setenv("VLM_TIMEOUT_S", "5")
+    assert VLMClient(providers=_single_prov()).timeout_s == 45.0
+    monkeypatch.setenv("VLM_TIMEOUT_S", "300")
+    assert VLMClient(providers=_single_prov()).timeout_s == 60.0
+    monkeypatch.setenv("VLM_TIMEOUT_S", "55")
+    c55 = VLMClient(providers=_single_prov())
+    assert c55.timeout_s == 55.0 and c55.http_timeout.read == 55.0
+    assert VLMClient(providers=_single_prov(), timeout_s=12).timeout_s == 45.0
+    assert VLMClient(providers=_single_prov(), timeout_s=180).timeout_s == 60.0
+
+
+def test_single_provider_circuit_breaker_trips_and_fails_fast(env):
+    assert vlm.BREAKER_FAILS == 3 and vlm.BREAKER_OPEN_S == 120
+    api = FakeAPI({"A": [HTTPErr(503)]})
+    c = VLMClient(providers=_single_prov(), retries_per_provider=0)
+    c._client = lambda prov: api.for_client(prov.name, c._key_idx.get(prov.name, 0))
+    for _ in range(3):
+        with pytest.raises(ProviderError) as err:
+            c.ask([IMG], "x")
+        assert err.value.transient and err.value.kind == "server_error"
+    assert len(api.calls) == 3
+    with pytest.raises(ProviderError) as err:
+        c.ask([IMG], "x")
+    assert not err.value.transient and err.value.kind == "circuit_open"
+    assert "circuit_open" in str(err.value)
+    assert len(api.calls) == 3          # skipped cleanly without calling upstream again
+
+
+@pytest.mark.parametrize("code", [400, 401, 402, 403, 404, 413, 415, 422])
+def test_single_provider_4xx_errors_fail_fast(env, code):
+    api = FakeAPI({"A": [HTTPErr(code)]})
+    with pytest.raises(ProviderError) as err:
+        client(api, _single_prov(with_backup=False)).ask([IMG], "x")
+    assert not err.value.transient
+    assert len(api.calls) == 1
+
+
+@pytest.mark.parametrize("code", [401, 402, 403, 404])
+def test_multi_provider_failover_preserved_for_auth_and_404(env, code):
+    api = FakeAPI({("A", 0): [HTTPErr(code)], ("A", 1): [HTTPErr(code)], "B": ["ok"]})
+    r = client(api, provs()).ask([IMG], "x")
+    assert r.model == "b-extractor"
+
+
+def test_unknown_validation_and_content_block_errors_fail_fast(env):
+    for exc, kind in [
+        (RuntimeError("unexpected boom"), "RuntimeError"),
+        (ValueError("bad schema"), "validation_error"),
+    ]:
+        api = FakeAPI({"A": [exc]})
+        with pytest.raises(ProviderError) as err:
+            client(api, _single_prov()).ask([IMG], "x")
+        assert not err.value.transient and err.value.kind == kind
+        assert len(api.calls) == 1
+
+    def make_resp(choices):
+        return SimpleNamespace(choices=choices, usage=None)
+
+    for bad_reply in [
+        make_resp([SimpleNamespace(message=SimpleNamespace(content="", refusal="policy"), finish_reason="stop")]),
+        make_resp([SimpleNamespace(message=SimpleNamespace(content="blocked", refusal=None), finish_reason="content_filter")]),
+    ]:
+        c = client(FakeAPI({}), _single_prov())
+        c._client = lambda prov, r=bad_reply: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: r)))
+        with pytest.raises(ProviderError) as err:
+            c.ask([IMG], "x")
+        assert not err.value.transient and err.value.kind == "content_blocked"
+
+
+def test_empty_choices_and_none_content_are_retryable_empty_reply(env):
+    for bad_reply in [
+        SimpleNamespace(choices=[], usage=None),
+        SimpleNamespace(choices=[SimpleNamespace(message=None, finish_reason="stop")], usage=None),
+        SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, refusal=None), finish_reason="stop")], usage=None),
+    ]:
+        vlm._BREAKER.clear()
+        calls = []
+        c = client(FakeAPI({}), _single_prov())
+        def create(**kw):
+            calls.append(1)
+            return bad_reply
+        c._client = lambda prov: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        with pytest.raises(ProviderError) as err:
+            c.ask([IMG], "x")
+        assert err.value.transient and err.value.kind == "empty_reply"
+        assert len(calls) == 2
+
+
+def test_nvidia_content_safety_503_no_backup_key_loop_and_logged(env, caplog):
+    err_503 = DetailedHTTPErr(
+        503,
+        "Error code: 503 - content safety screening is temporarily unavailable",
+        body={"error": {"message": "content safety screening is temporarily unavailable"}},
+        headers={"x-request-id": "req-123", "nvcf-reqid": "nvcf-456", "nvcf-status": "errored"},
+    )
+    api = FakeAPI({"A": [err_503], ("A", 1): [err_503]})
+    c = client(api, _single_prov(with_backup=True))
+    with caplog.at_level("WARNING", logger="adreader.vlm"):
+        with pytest.raises(ProviderError) as err:
+            c.ask([IMG], "x")
+    assert err.value.transient and err.value.kind == "content_safety_unavailable"
+    assert len(api.calls) == 1          # no pointless inner retry or backup-key switch
+    assert "503" in str(err.value) and "req-123" in str(err.value) and "nvcf-456" in str(err.value)
+    assert "content safety screening is temporarily unavailable" in caplog.text
+
+    rows = [dict(r) for r in opsdb.connect().execute("SELECT * FROM usage ORDER BY id")]
+    assert len(rows) == 1
+    assert rows[0]["http_status"] == 503
+    assert rows[0]["error_type"] == "content_safety_unavailable"
+    assert "req-123" in rows[0]["error_message"] and "nvcf-456" in rows[0]["error_message"]
+    assert "content safety screening is temporarily unavailable" in rows[0]["response_body"]
+
+    # Bounded body (~2KB)
+    big_err = DetailedHTTPErr(502, "bad gateway", body="x" * 5000, headers={"x-request-id": "big-1"})
+    api2 = FakeAPI({"A": [big_err]})
+    c2 = client(api2, _single_prov())
+    with pytest.raises(ProviderError):
+        c2.ask([IMG], "x", retries=0)
+    last_row = dict(opsdb.connect().execute("SELECT * FROM usage ORDER BY id DESC LIMIT 1").fetchone())
+    assert len(last_row["response_body"]) == vlm.MAX_ERROR_BODY_CHARS
+    assert len(last_row["error_message"]) <= vlm.MAX_ERROR_BODY_CHARS
+
+
+def test_opsdb_migrates_legacy_schema_safely(tmp_path):
+    import sqlite3
+    db_path = tmp_path / "legacy_ops.sqlite"
+    raw = sqlite3.connect(db_path)
+    raw.executescript("""
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY, status TEXT NOT NULL, stage TEXT, name TEXT NOT NULL,
+            input_path TEXT NOT NULL, dedupe_key TEXT, options TEXT NOT NULL DEFAULT '{}',
+            attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 4,
+            next_attempt_at REAL, last_error TEXT, error_kind TEXT, worker TEXT,
+            heartbeat_at REAL, created_at REAL NOT NULL, updated_at REAL NOT NULL, completed_at REAL
+        );
+        CREATE TABLE usage (
+            id INTEGER PRIMARY KEY, ts REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+            role TEXT, job_id INTEGER, ok INTEGER NOT NULL, error_type TEXT, http_status INTEGER,
+            latency_s REAL, tokens_in INTEGER, tokens_out INTEGER, cost_usd REAL
+        );
+        CREATE TABLE workers (name TEXT PRIMARY KEY, pid INTEGER, last_seen REAL);
+    """)
+    raw.close()
+    conn = opsdb.connect(db_path)
+    job_cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+    usage_cols = {r["name"] for r in conn.execute("PRAGMA table_info(usage)")}
+    assert "attempt_started_at" in job_cols
+    assert {"error_message", "response_body"} <= usage_cols
+    # idempotent on second connect
+    opsdb.connect(db_path).close()
+    conn.close()
+
+
+def test_ask_wall_clock_budget_stops_retries(env):
+    api = FakeAPI({"A": [HTTPErr(503)]})
+    c = client(api, _single_prov())
+    with pytest.raises(ProviderError):
+        c.ask([IMG], "x", deadline=time.monotonic() + 0.5)
+    assert len(api.calls) == 0
+
+
+def test_extract_repair_respects_shared_deadline(env, monkeypatch):
+    from adreader import extract as ext_mod
+    calls = []
+
+    class StubClient:
+        ask_budget_s = 45.0
+        def ask(self, *args, deadline=None, **kw):
+            calls.append(deadline)
+            return vlm.VLMReply("not valid json at all", "stub-m", 0.1, 10, 10)
+
+    monkeypatch.setattr(ext_mod.time, "monotonic", lambda: 100.0)
+    with pytest.raises(ValueError):
+        ext_mod.extract(IMG, None, client=StubClient())
+    assert len(calls) == 2 and calls[0] == calls[1] == 145.0
+
+
+def test_cancel_vs_worker_race_never_overwrites_cancelled(env, monkeypatch):
+    jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
+
+    def fake_run_ok(job, client_factory=None, conn=None, final_attempt=False):
+        jobs.cancel(job["id"])          # user cancels mid-flight
+        return None
+
+    monkeypatch.setattr(jobs, "run_job", fake_run_ok)
+    j = jobs.process_next("w")
+    assert j["status"] == "failed" and j["error_kind"] == "cancelled" and j["last_error"] == "cancelled by user"
+
+    jobs.retry(jid)
+    def fake_run_err(job, client_factory=None, conn=None, final_attempt=False):
+        jobs.cancel(job["id"])
+        raise ProviderError("503 outage", transient=True, kind="content_safety_unavailable")
+
+    monkeypatch.setattr(jobs, "run_job", fake_run_err)
+    j2 = jobs.process_next("w")
+    assert j2["status"] == "failed" and j2["error_kind"] == "cancelled" and j2["last_error"] == "cancelled by user"
+
+
+def test_recover_stale_marks_failed_at_max_attempts(env):
+    j1 = jobs.enqueue(_png(), "ad1.png", {})
+    jobs.claim("w1")
+    c = opsdb.connect()
+    c.execute("UPDATE jobs SET heartbeat_at = 0, attempts = max_attempts WHERE id = ?", (j1,))
+    assert jobs.recover_stale() == 1
+    row = jobs.get(j1)
+    assert row["status"] == "failed" and row["error_kind"] == "stale"
+    assert "max attempts reached" in row["last_error"]
+
+
+def test_retry_resets_attempt_state_and_preserves_created_at(env):
+    jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
+    created = jobs.get(jid)["created_at"]
+    api = FakeAPI({"A": [HTTPErr(503)]})
+    assert jobs.MAX_ATTEMPTS == 3 and jobs.BACKOFF_S == [10, 30]
+    c = opsdb.connect()
+    expected_waits = [10, 30]
+    for i, wait in enumerate(expected_waits, 1):
+        c.execute("UPDATE jobs SET next_attempt_at = 0 WHERE id = ?", (jid,))
+        vlm._BREAKER.clear()
+        t0 = time.time()
+        j = jobs.process_next("w", client_factory=_factory(api, _single_prov()))
+        assert j["status"] == "retrying" and j["attempts"] == i
+        assert t0 + wait - 2 <= j["next_attempt_at"] <= t0 + wait + 5
+        assert j["attempt_started_at"] is not None
+    # test retry_now clears backoff
+    assert jobs.retry_now(jid) is True
+    assert jobs.get(jid)["next_attempt_at"] is None
+    # final attempt (3) -> terminal failed
+    vlm._BREAKER.clear()
+    j = jobs.process_next("w", client_factory=_factory(api, _single_prov()))
+    assert j["status"] == "failed" and j["attempts"] == 3 and j["last_error"]
+    # manual retry resets attempt fields and clears stale error, keeps created_at
+    jobs.retry(jid)
+    r = jobs.get(jid)
+    assert r["status"] == "queued" and r["attempts"] == 0
+    assert r["next_attempt_at"] is None and r["error_kind"] is None
+    assert r["last_error"] is None and r["attempt_started_at"] is None
+    assert r["created_at"] == created

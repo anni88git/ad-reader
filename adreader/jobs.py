@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import pickle
 import shutil
 import threading
@@ -33,11 +34,18 @@ from .validate import validate
 from .verify import verify
 from .vlm import ProviderError, VLMClient
 
+logger = logging.getLogger(__name__)
+
 JOBS_DIR = DATA_DIR / "jobs"
-BACKOFF_S = [30, 120, 600]          # wait before automatic retry 1, 2, 3
-MAX_ATTEMPTS = 4
+BACKOFF_S = [10, 30]                 # wait before automatic retry 1, 2 (then terminal failed on attempt 3)
+MAX_ATTEMPTS = 3
 STALE_S = 180                        # processing job without heartbeat for this long -> recovered
+MAX_LAST_ERROR_CHARS = 2500
 ACTIVE = ("queued", "processing", "retrying")
+
+
+class JobCancelled(RuntimeError):
+    """Raised internally when a job is cancelled while a worker is executing it."""
 
 
 # ------------------------------------------------------------------------------------ queue API
@@ -95,19 +103,30 @@ def _row(r) -> dict:
 
 
 def retry(jid: int, conn=None) -> None:
-    """Put a failed job back in the queue (manual retry). Checkpoints are kept."""
+    """Put a failed job back in the queue (manual retry). Checkpoints are kept; stale error and
+    attempt timer are cleared while `created_at` preserves total job age."""
     c = conn or opsdb.connect()
     c.execute("UPDATE jobs SET status='queued', attempts=0, next_attempt_at=NULL, error_kind=NULL, "
-              "updated_at=? WHERE id=? AND status='failed'", (time.time(), jid))
+              "last_error=NULL, attempt_started_at=NULL, heartbeat_at=NULL, updated_at=? "
+              "WHERE id=? AND status='failed'", (time.time(), jid))
+
+
+def retry_now(jid: int, conn=None) -> bool:
+    """Clear retry backoff so a waiting 'retrying' job is picked up immediately by a worker."""
+    c = conn or opsdb.connect()
+    cur = c.execute("UPDATE jobs SET next_attempt_at=NULL, updated_at=? "
+                    "WHERE id=? AND status='retrying' AND attempts < max_attempts", (time.time(), jid))
+    return cur.rowcount > 0
 
 
 def cancel(jid: int, conn=None) -> bool:
     """Stop waiting for a queued / processing / retrying job (user action): it becomes 'failed' with
-    'cancelled by user', so it can be retried. Checkpoints are kept. A worker that is still in the middle of
-    the job may finish it and mark it completed afterwards - nothing is lost either way."""
+    'cancelled by user', so it can be retried. Checkpoints are kept. In-flight worker writes are guarded
+    by status='processing', so cancellation is never overwritten back to retrying/completed."""
     c = conn or opsdb.connect()
     cur = c.execute("UPDATE jobs SET status='failed', last_error='cancelled by user', error_kind='cancelled', "
-                    "updated_at=? WHERE id=? AND status IN ('queued','processing','retrying')", (time.time(), jid))
+                    "next_attempt_at=NULL, updated_at=? WHERE id=? AND status IN ('queued','processing','retrying')",
+                    (time.time(), jid))
     return cur.rowcount > 0
 
 
@@ -127,7 +146,8 @@ def claim(worker: str, conn=None, job_id: int | None = None) -> dict | None:
             c.execute("COMMIT")
             return None
         c.execute("UPDATE jobs SET status='processing', attempts=attempts+1, worker=?, heartbeat_at=?, "
-                  "updated_at=? WHERE id=?", (worker, now, now, r["id"]))
+                  "attempt_started_at=?, next_attempt_at=NULL, updated_at=? WHERE id=?",
+                  (worker, now, now, now, r["id"]))
         c.execute("COMMIT")
     except Exception:
         c.execute("ROLLBACK")
@@ -136,19 +156,35 @@ def claim(worker: str, conn=None, job_id: int | None = None) -> dict | None:
 
 
 def recover_stale(conn=None, stale_s: float = STALE_S) -> int:
-    """Jobs left 'processing' by a crashed worker go back to the queue."""
+    """Jobs left 'processing' by a crashed worker go back to retrying, or fail permanently once
+    attempts >= max_attempts."""
     c = conn or opsdb.connect()
     now = time.time()
-    cur = c.execute("UPDATE jobs SET status='retrying', next_attempt_at=?, last_error=COALESCE(last_error,'') || "
-                    "' [worker stopped during processing - recovered]', updated_at=? "
-                    "WHERE status='processing' AND heartbeat_at < ?", (now, now, now - stale_s))
-    return cur.rowcount
+    cutoff = now - stale_s
+    cur_failed = c.execute(
+        "UPDATE jobs SET status='failed', next_attempt_at=NULL, error_kind='stale', "
+        "last_error=COALESCE(last_error,'') || ' [worker stopped during processing - max attempts reached]', "
+        "updated_at=? WHERE status='processing' AND COALESCE(heartbeat_at, updated_at) < ? "
+        "AND attempts >= max_attempts", (now, cutoff))
+    cur_retry = c.execute(
+        "UPDATE jobs SET status='retrying', next_attempt_at=?, "
+        "last_error=COALESCE(last_error,'') || ' [worker stopped during processing - recovered]', "
+        "updated_at=? WHERE status='processing' AND COALESCE(heartbeat_at, updated_at) < ? "
+        "AND attempts < max_attempts", (now, now, cutoff))
+    return cur_failed.rowcount + cur_retry.rowcount
 
 
-def _set(c, jid: int, **kw) -> None:
+def _set(c, jid: int, **kw) -> bool:
+    """Update job row only if still 'processing' (prevents overwriting user cancellation)."""
     kw["updated_at"] = time.time()
     cols = ", ".join(f"{k}=?" for k in kw)
-    c.execute(f"UPDATE jobs SET {cols} WHERE id=?", (*kw.values(), jid))
+    cur = c.execute(f"UPDATE jobs SET {cols} WHERE id=? AND status='processing'", (*kw.values(), jid))
+    return cur.rowcount > 0
+
+
+def _is_cancelled(c, jid: int) -> bool:
+    r = c.execute("SELECT status FROM jobs WHERE id=?", (jid,)).fetchone()
+    return r is None or r["status"] != "processing"
 
 
 # ------------------------------------------------------------------------------------ runner
@@ -178,9 +214,14 @@ class _Heartbeat:
 
     def _run(self):
         c = opsdb.connect()
-        while not self._stop.wait(self.every):
-            c.execute("UPDATE jobs SET heartbeat_at=? WHERE id=?", (time.time(), self.jid))
-        c.close()
+        try:
+            while not self._stop.wait(self.every):
+                cur = c.execute("UPDATE jobs SET heartbeat_at=? WHERE id=? AND status='processing'",
+                                (time.time(), self.jid))
+                if cur.rowcount == 0:
+                    break
+        finally:
+            c.close()
 
     def __enter__(self):
         self._t.start()
@@ -201,7 +242,12 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
 
     def stage(name):
         if not readonly:
-            _set(c, jid, stage=name)
+            if not _set(c, jid, stage=name):
+                raise JobCancelled(f"job #{jid} cancelled before stage '{name}'")
+
+    def check_active():
+        if not readonly and _is_cancelled(c, jid):
+            raise JobCancelled(f"job #{jid} cancelled")
 
     def get_client():
         nonlocal client
@@ -212,6 +258,7 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
     token = usage.current_job.set(jid)
     try:
         # 1. OCR (local CPU) - checkpoint
+        check_active()
         f_ocr = d / "ocr.pkl"
         if f_ocr.exists():
             ocr = pickle.loads(f_ocr.read_bytes())
@@ -223,6 +270,7 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
             ocr = ocr_mod.run_ocr(img, langs=tuple(opt.get("langs") or ocr_mod.DEFAULT_LANGS))
             f_ocr.write_bytes(pickle.dumps(ocr))
         # 2. extraction (model call) - checkpoint
+        check_active()
         f_raw = d / "raw.json"
         if f_raw.exists():
             rj = json.loads(f_raw.read_text(encoding="utf-8"))
@@ -240,6 +288,7 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
         # 3. independent verifier (model call) - checkpoint. A transient failure retries the job
         #    (extraction is not repeated); on the final attempt the record is made without it,
         #    exactly as the pipeline always did (the record notes it, validation is stricter).
+        check_active()
         f_ver = d / "verifier.json"
         ver, models = None, [rj["model"]]
         want_verifier = opt.get("verifier", True)
@@ -269,12 +318,14 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
         else:
             models.append(f"verifier failed: {vj.get('failed')}")
         # 4. deterministic validation + master-data linking (unchanged pipeline code)
+        check_active()
         stage("validate")
         from .pipeline import ocr_corpus_key
         rec = validate(raw, ocr, image=img, image_name=job["name"], verifier=ver)
         safe_link_records(rec, ocr_corpus_key(ocr))   # DB failure -> unresolved, never invented IDs
         rec.models_used = models
         rec.timings_s = {"extract": rj.get("seconds", 0)}
+        check_active()
         (d / "record.json").write_text(rec.model_dump_json(indent=1), encoding="utf-8")
         return JobOutput(rec, raw, ocr, img, region, ver)
     finally:
@@ -305,18 +356,33 @@ def process_next(worker: str, client_factory=VLMClient, conn=None, job_id: int |
     try:
         with _Heartbeat(jid):
             run_job(job, client_factory, c, final_attempt=final)
-        _set(c, jid, status="completed", stage="done", last_error=None, error_kind=None, completed_at=time.time())
+        if not _set(c, jid, status="completed", stage="done", last_error=None, error_kind=None,
+                    next_attempt_at=None, completed_at=time.time()):
+            logger.info("job #%s completed in worker after status changed; preserving DB status", jid)
+    except JobCancelled:
+        logger.info("job #%s cancelled while processing; skipping status write", jid)
     except ProviderError as e:
+        err_msg = f"attempt {job['attempts']}: {e}"[:MAX_LAST_ERROR_CHARS]
         if e.transient and not final:
             wait = BACKOFF_S[min(job["attempts"] - 1, len(BACKOFF_S) - 1)]
-            _set(c, jid, status="retrying", next_attempt_at=time.time() + wait,
-                 last_error=f"attempt {job['attempts']}: {e}"[:1000], error_kind=e.kind)
+            if _set(c, jid, status="retrying", next_attempt_at=time.time() + wait,
+                    last_error=err_msg, error_kind=e.kind):
+                logger.warning("job #%s scheduled for retry in %ss (%s): %s", jid, wait, e.kind, err_msg)
+            else:
+                logger.info("job #%s failed transiently after status changed (cancelled); not retrying", jid)
         else:
-            _set(c, jid, status="failed", last_error=f"attempt {job['attempts']}: {e}"[:1000],
-                 error_kind=e.kind if e.transient else "permanent")
+            kind = e.kind if (e.transient or e.kind != "transient") else "permanent"
+            if _set(c, jid, status="failed", next_attempt_at=None, last_error=err_msg, error_kind=kind):
+                logger.error("job #%s failed permanently (%s): %s", jid, kind, err_msg)
+            else:
+                logger.info("job #%s failed after status changed; preserving DB status", jid)
     except Exception as e:      # unreadable image, configuration problem, bug: keep the job, stop retrying
-        _set(c, jid, status="failed", last_error=f"{type(e).__name__}: {e}"[:1000],
-             error_kind="config" if "provider" in str(e).lower() else "error")
+        err_msg = f"{type(e).__name__}: {e}"[:MAX_LAST_ERROR_CHARS]
+        kind = "config" if "provider" in str(e).lower() else "error"
+        if _set(c, jid, status="failed", next_attempt_at=None, last_error=err_msg, error_kind=kind):
+            logger.exception("job #%s failed (%s): %s", jid, kind, err_msg)
+        else:
+            logger.info("job #%s errored after status changed; preserving DB status", jid)
     return get(jid, c)
 
 
