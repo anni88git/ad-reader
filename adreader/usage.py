@@ -6,11 +6,15 @@ The current job id is taken from a context variable set by the job runner.
 from __future__ import annotations
 
 import contextvars
+import logging
 import statistics
 import threading
 import time
 
 from . import opsdb
+
+logger = logging.getLogger(__name__)
+MAX_LOG_FIELD_CHARS = 2048
 
 current_job: contextvars.ContextVar[int | None] = contextvars.ContextVar("current_job", default=None)
 _log_errors = 0
@@ -23,18 +27,27 @@ def _db():
     return _local.conn
 
 
+def _clip(value: str | None, limit: int = MAX_LOG_FIELD_CHARS) -> str | None:
+    if value is None:
+        return None
+    s = str(value)
+    return s[:limit] if len(s) > limit else s
+
+
 def log(provider: str, model: str, role: str, ok: bool, *, error_type: str | None = None,
-        http_status: int | None = None, latency_s: float | None = None, tokens_in: int | None = None,
+        http_status: int | None = None, error_message: str | None = None, response_body: str | None = None,
+        latency_s: float | None = None, tokens_in: int | None = None,
         tokens_out: int | None = None, cost_usd: float | None = None, conn=None) -> None:
     global _log_errors
     try:
         (conn or _db()).execute(
-            "INSERT INTO usage(ts, provider, model, role, job_id, ok, error_type, http_status, latency_s, "
-            "tokens_in, tokens_out, cost_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO usage(ts, provider, model, role, job_id, ok, error_type, http_status, error_message, "
+            "response_body, latency_s, tokens_in, tokens_out, cost_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (time.time(), provider, model, role, current_job.get(), int(ok), error_type, http_status,
-             latency_s, tokens_in, tokens_out, cost_usd))
-    except Exception:
+             _clip(error_message), _clip(response_body), latency_s, tokens_in, tokens_out, cost_usd))
+    except Exception as exc:
         _log_errors += 1
+        logger.warning("usage log write failed: %s", exc)
 
 
 def _pct(v: list[float], q: float) -> float | None:

@@ -10,11 +10,14 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import logging
 import os
 import pickle
 import sys
 import time
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 import cv2
 import numpy as np
@@ -144,6 +147,7 @@ def _embedded_worker():
                 jobs.recover_stale(c)
                 j = jobs.process_next(name, conn=c)
             except Exception:                        # never let the thread die on one bad job / DB hiccup
+                logger.exception("embedded worker loop error")
                 j = None
                 time.sleep(5)
             if not j:
@@ -154,13 +158,13 @@ def _embedded_worker():
         for step in (lambda: ocr_mod._engine("latin"), lambda: ocr_mod._engine("devanagari")):
             try:
                 step()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("OCR warm-up failed: %s", exc)
         try:
             from adreader import rag
             rag.get_embedder(download=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("RAG embedder warm-up failed: %s", exc)
 
     threading.Thread(target=warm_up, daemon=True, name="adreader-warm-up").start()
     t = threading.Thread(target=loop, daemon=True, name="adreader-embedded-worker")
@@ -210,6 +214,10 @@ def _elapsed(j: dict) -> float:
     return max(0.0, time.time() - (j.get("created_at") or time.time()))
 
 
+def _attempt_elapsed(j: dict) -> float:
+    return max(0.0, time.time() - (j.get("attempt_started_at") or j.get("created_at") or time.time()))
+
+
 def _fmt_elapsed(sec: float) -> str:
     return f"{int(sec // 60)}:{int(sec % 60):02d}"
 
@@ -227,7 +235,15 @@ def _job_card(j: dict) -> str:
     sub = f"{STAGE_TEXT.get(stage, stage)} · attempt {j['attempts']}/{j['max_attempts']}"
     if status == "retrying" and j["next_attempt_at"]:
         sub += f" · next try in {max(0, int(j['next_attempt_at'] - time.time()))} s"
-    timer = f'<span class="lp-time">{_fmt_elapsed(_elapsed(j))}</span>' if status in jobs.ACTIVE else ""
+    timer = ""
+    if status in jobs.ACTIVE:
+        total = _elapsed(j)
+        attempt_s = _attempt_elapsed(j)
+        if j.get("attempt_started_at") and abs(total - attempt_s) >= 5:
+            timer_txt = f"attempt {_fmt_elapsed(attempt_s)} · total {_fmt_elapsed(total)}"
+        else:
+            timer_txt = _fmt_elapsed(total)
+        timer = f'<span class="lp-time">{timer_txt}</span>'
     return (f'<div class="lp-card lp-{status}"><div class="lp-head"><span class="lp-pulse"></span>'
             f'<p class="lp-title">{STATUS_TITLE.get(status, status)} · Job #{j["id"]}</p>{timer}</div>'
             f'<p class="lp-name">{html.escape(str(j["name"]))}</p><div class="lp-steps">{steps}</div>'
@@ -238,13 +254,31 @@ def _stalled(j: dict) -> str | None:
     """Why this active job looks stuck, or None."""
     if j["status"] == "processing" and j.get("heartbeat_at") and time.time() - j["heartbeat_at"] > HEARTBEAT_LOST_S:
         return "The worker processing this job has stopped responding."
-    if j["status"] in jobs.ACTIVE and _elapsed(j) > STALL_S:
-        return f"This is taking longer than usual ({_fmt_elapsed(_elapsed(j))})."
+    if j["status"] == "processing" and _attempt_elapsed(j) > STALL_S:
+        return f"This attempt is taking longer than usual ({_fmt_elapsed(_attempt_elapsed(j))})."
+    if j["status"] == "queued" and _elapsed(j) > STALL_S:
+        return f"This job has been waiting longer than usual ({_fmt_elapsed(_elapsed(j))})."
     return None
 
 
 def _cancel_job(jid: int) -> None:
     jobs.cancel(jid)
+
+
+def _retry_now_job(jid: int) -> None:
+    jobs.retry_now(jid)
+
+
+def _render_job_error(j: dict, expanded: bool = False) -> None:
+    err = j.get("last_error")
+    if not err:
+        return
+    kind = j.get("error_kind") or "error"
+    summary = err if len(err) <= 280 else err[:280] + "…"
+    st.caption(f"Last error ({kind}) · attempt {j['attempts']}/{j['max_attempts']}: {summary}")
+    if len(err) > 280 or expanded:
+        with st.expander("Full upstream error details", expanded=expanded):
+            st.code(err, language="text")
 
 
 @st.fragment(run_every=3)
@@ -254,10 +288,20 @@ def _live_status(jids: list[int]):
     rows = [jobs.get(j) for j in jids]
     for j in rows:
         st.markdown(_job_card(j), unsafe_allow_html=True)
-        why = _stalled(j)
-        if why:
-            st.warning(f"{why} You can cancel it (it can be retried later) or keep waiting.")
-            st.button("✕ Cancel job", key=f"cancel:{j['id']}", on_click=_cancel_job, args=(j["id"],))
+        if j["status"] == "retrying":
+            _render_job_error(j, expanded=False)
+            c1, c2 = st.columns(2)
+            c1.button("↻ Retry now", key=f"retry_now:{j['id']}", on_click=_retry_now_job, args=(j["id"],),
+                      width="stretch")
+            c2.button("✕ Cancel job", key=f"cancel:{j['id']}", on_click=_cancel_job, args=(j["id"],),
+                      width="stretch")
+        elif j["status"] == "failed":
+            _render_job_error(j, expanded=True)
+        else:
+            why = _stalled(j)
+            if why:
+                st.warning(f"{why} You can cancel it (it can be retried later) or keep waiting.")
+                st.button("✕ Cancel job", key=f"cancel:{j['id']}", on_click=_cancel_job, args=(j["id"],))
     if not any(j["status"] in jobs.ACTIVE for j in rows):
         st.rerun(scope="app")
 
@@ -271,8 +315,7 @@ def job_panel(jids: list[int], img: np.ndarray | None = None) -> bool:
         for j in rows:
             if j["status"] == "failed":
                 st.markdown(_job_card(j), unsafe_allow_html=True)
-                if j["last_error"]:
-                    st.caption(f"Last error ({j['error_kind']}): {j['last_error'][:300]}")
+                _render_job_error(j, expanded=True)
                 st.warning("The ad and the finished steps are saved. Retrying continues from the failed step.")
                 if st.button("🔁 Retry job", key=f"retry:{j['id']}"):
                     jobs.retry(j["id"])
@@ -293,8 +336,11 @@ def job_panel(jids: list[int], img: np.ndarray | None = None) -> bool:
         else:
             for j in rows:
                 st.markdown(_job_card(j), unsafe_allow_html=True)
-                if j["status"] == "retrying" and j["last_error"]:
-                    st.caption(f"Last error ({j['error_kind']}): {j['last_error'][:300]}")
+                if j["status"] == "retrying":
+                    _render_job_error(j, expanded=False)
+                    if st.button("✕ Cancel job", key=f"cancel_noworker:{j['id']}"):
+                        jobs.cancel(j["id"])
+                        st.rerun()
             st.info("No background worker is running (start one with `python scripts/worker.py`). "
                     "You can process the job right here - it is still saved as a job.")
             if st.button("▶ Process now in this session", key=f"here:{'-'.join(map(str, active))}", type="primary"):
@@ -1381,6 +1427,9 @@ def page_jobs():
                 if r2.button("🔁 Retry", key="jobs_retry", width="stretch"):
                     jobs.retry(f)
                     st.rerun()
+                sel_failed = next((r for r in failed if r["id"] == f), None)
+                if sel_failed:
+                    _render_job_error(sel_failed, expanded=False)
             else:
                 st.caption("No failed jobs.")
             if active and not alive:            # no worker (e.g. Hugging Face Spaces): run them in this session

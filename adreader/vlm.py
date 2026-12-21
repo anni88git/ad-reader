@@ -4,16 +4,33 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import time
 from dataclasses import dataclass
 
+import httpx
 import numpy as np
 from openai import OpenAI
 
 from . import preprocess as pp
 from .config import VLMConfig, vlm_config
+
+logger = logging.getLogger(__name__)
+
+MIN_TIMEOUT_S = 45.0
+DEFAULT_TIMEOUT_S = 50.0
+MAX_TIMEOUT_S = 60.0
+CONNECT_TIMEOUT_S = 10.0
+WRITE_TIMEOUT_S = 15.0
+POOL_TIMEOUT_S = 10.0
+
+DEFAULT_ASK_BUDGET_S = 90.0
+MAX_ASK_BUDGET_S = 120.0
+MAX_ERROR_BODY_CHARS = 2048
+
+NVIDIA_SAFETY_UNAVAILABLE_MSG = "content safety screening is temporarily unavailable"
 
 
 @dataclass
@@ -27,7 +44,7 @@ class VLMReply:
 
 class ProviderError(RuntimeError):
     """A model call failed. `transient` errors (timeout, rate limit, 5xx, empty reply) are worth
-    retrying later; permanent ones (bad request) are not."""
+    retrying later; permanent ones (bad request, content block, validation, unknown) are not."""
     def __init__(self, msg: str, transient: bool = True, kind: str = "transient"):
         super().__init__(msg)
         self.transient = transient
@@ -43,27 +60,95 @@ class EmptyReply(RuntimeError):
     pass
 
 
-def _classify(e: Exception) -> tuple[str, int | None, bool]:
-    """(error_type, http_status, transient)."""
+class ContentBlocked(RuntimeError):
+    pass
+
+
+def _clamp_timeout(raw: float) -> float:
+    return max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, float(raw)))
+
+
+def _build_timeout(read_s: float) -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=CONNECT_TIMEOUT_S,
+        read=float(read_s),
+        write=WRITE_TIMEOUT_S,
+        pool=POOL_TIMEOUT_S,
+    )
+
+
+def _extract_error_details(e: Exception) -> dict:
+    """Pull raw HTTP status, request IDs, exception text, and bounded upstream body (<= ~2 KB)."""
     code = getattr(e, "status_code", None)
-    name = type(e).__name__
+    resp = getattr(e, "response", None)
+    req_ids: dict[str, str] = {}
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        for h in ("x-request-id", "nvcf-reqid", "nvcf-status"):
+            val = headers.get(h)
+            if val:
+                req_ids[h] = str(val)
+    body = ""
+    resp_text = getattr(resp, "text", None)
+    if isinstance(resp_text, str) and resp_text.strip():
+        body = resp_text.strip()
+    else:
+        raw_body = getattr(e, "body", None)
+        if raw_body is not None:
+            if isinstance(raw_body, (dict, list)):
+                try:
+                    body = json.dumps(raw_body, ensure_ascii=False)
+                except TypeError:
+                    body = str(raw_body)
+            else:
+                body = str(raw_body)
+    body = body[:MAX_ERROR_BODY_CHARS]
+    message = str(e)[:MAX_ERROR_BODY_CHARS]
+    return {
+        "status_code": code,
+        "req_ids": req_ids,
+        "body": body,
+        "message": message,
+        "exc_type": type(e).__name__,
+    }
+
+
+def _classify(e: Exception, multi_provider: bool = False) -> tuple[str, int | None, bool]:
+    """(error_type, http_status, transient)."""
+    details = _extract_error_details(e)
+    code = details["status_code"]
+    name = details["exc_type"]
+    combined = f"{details['message']} {details['body']}".lower()
+    if isinstance(e, ContentBlocked):
+        return "content_blocked", code, False
+    if NVIDIA_SAFETY_UNAVAILABLE_MSG in combined and code in (503, None):
+        return "content_safety_unavailable", code or 503, True
     if code in (401, 402, 403):
-        return "auth_or_quota", code, True          # key/quota problem: another key/provider may work
+        # Only retryable across alternate providers; fail fast on a single-provider setup.
+        return "auth_or_quota", code, bool(multi_provider)
     if code == 429:
         return "rate_limit", code, True
     if code is not None and code >= 500:
         return "server_error", code, True
     if code == 404:
-        return "model_not_found", code, True        # provider-specific: the next provider may have it
+        return "model_not_found", code, bool(multi_provider)
+    if code == 413:
+        return "payload_too_large", code, False
+    if code == 415:
+        return "unsupported_media_type", code, False
+    if code == 422:
+        return "validation_error", code, False
     if code is not None:
         return "bad_request", code, False
-    if "Timeout" in name:
+    if "Timeout" in name or isinstance(e, (TimeoutError, httpx.TimeoutException)):
         return "timeout", None, True
-    if "Connection" in name:
+    if "Connection" in name or isinstance(e, (ConnectionError, httpx.NetworkError)):
         return "connection", None, True
     if isinstance(e, EmptyReply):
         return "empty_reply", None, True
-    return name, None, True
+    if isinstance(e, (ValueError, TypeError)) or "Validation" in name:
+        return "validation_error", None, False
+    return name, None, False
 
 
 # circuit breaker shared by all clients in this process: provider -> [consecutive failures, open until]
@@ -95,16 +180,22 @@ def _env_float(k: str, d: float) -> float:
 
 class VLMClient:
     """Same interface as before (`ask`). Calls go through a chain of VALIDATED providers
-    (adreader/providers.py) with a bounded timeout, bounded retries per provider, a circuit breaker,
-    a one-time switch to the provider's backup key on auth/quota errors, and a usage log row for
-    every attempt (adreader/usage.py).
+    (adreader/providers.py) with a bounded timeout, bounded retries per provider, a circuit breaker
+    (enforced for single-provider setups too), a one-time switch to the provider's backup key on
+    rate-limit / multi-provider auth errors, a wall-clock ask budget, and a usage log row (with raw
+    upstream error body) for every attempt (adreader/usage.py).
 
     VLMClient(cfg) with an explicit VLMConfig = a single provider (benchmarks / scripts)."""
 
     def __init__(self, cfg: VLMConfig | None = None, providers: list | None = None,
-                 timeout_s: float | None = None, retries_per_provider: int | None = None):
+                 timeout_s: float | None = None, retries_per_provider: int | None = None,
+                 ask_budget_s: float | None = None):
         from .providers import Provider, production_chain
-        self.timeout_s = timeout_s or _env_float("VLM_TIMEOUT_S", 120)
+        raw_timeout = timeout_s if timeout_s is not None else _env_float("VLM_TIMEOUT_S", DEFAULT_TIMEOUT_S)
+        self.timeout_s = _clamp_timeout(raw_timeout)
+        self.http_timeout = _build_timeout(self.timeout_s)
+        raw_budget = ask_budget_s if ask_budget_s is not None else _env_float("VLM_ASK_BUDGET_S", DEFAULT_ASK_BUDGET_S)
+        self.ask_budget_s = max(self.timeout_s, min(MAX_ASK_BUDGET_S, float(raw_budget)))
         self.retries = int(retries_per_provider if retries_per_provider is not None
                            else _env_float("VLM_RETRIES_PER_PROVIDER", 1))
         if cfg is not None:
@@ -134,7 +225,7 @@ class VLMClient:
         k = (prov.name, i)
         if k not in self._clients:
             self._clients[k] = OpenAI(base_url=prov.base_url, api_key=self._keys[prov.name][i],
-                                      timeout=self.timeout_s, max_retries=0)
+                                      timeout=self.http_timeout, max_retries=0)
         return self._clients[k]
 
     def _extra_body(self, model: str) -> dict:
@@ -165,7 +256,7 @@ class VLMClient:
 
     def ask(self, images: list[np.ndarray], prompt: str, system: str | None = None,
             model: str | None = None, max_tokens: int = 4096, max_side: int = 2048,
-            retries: int | None = None) -> VLMReply:
+            retries: int | None = None, deadline: float | None = None) -> VLMReply:
         from . import usage
         content = []
         for img in images:
@@ -175,26 +266,61 @@ class VLMClient:
         messages = ([{"role": "system", "content": system}] if system else []) + \
                    [{"role": "user", "content": content}]
         n_retry = self.retries if retries is None else min(retries, self.retries)
+        ask_deadline = deadline if deadline is not None else (time.monotonic() + self.ask_budget_s)
         errors: list[str] = []
         route = self._route(model)
+        multi_provider = len(route) > 1
+        breaker_skipped = 0
+        budget_exhausted = False
+        last_transient = True
+        last_kind = "transient"
         for prov, m, role in route:
-            if _breaker_open(prov.name) and len(route) > 1:
-                errors.append(f"{prov.name}: skipped (circuit open after repeated failures)")
+            if _breaker_open(prov.name):
+                rem = max(0, int(_BREAKER[prov.name][1] - time.time()))
+                msg = (f"{prov.name}: skipped (circuit_open after {BREAKER_FAILS} consecutive failures; "
+                       f"retry in {rem} s)")
+                logger.warning("VLM call skipped: %s", msg)
+                errors.append(msg)
+                breaker_skipped += 1
                 continue
             attempt = 0
             while attempt <= n_retry:
+                remaining = ask_deadline - time.monotonic()
+                if remaining <= 1.0:
+                    budget_exhausted = True
+                    msg = f"{prov.name}/{m}: wall_clock_budget exhausted ({self.ask_budget_s:.0f}s limit)"
+                    logger.warning("VLM ask stopped: %s", msg)
+                    errors.append(msg)
+                    break
                 t = time.perf_counter()
                 try:
                     sampling = {"temperature": 0, "top_p": 1}
                     if "kimi" in m.lower():          # provider pins these for Kimi models
                         sampling = {"temperature": 0.6, "top_p": 0.95}
+                    call_timeout = _build_timeout(min(self.timeout_s, remaining))
                     r = self._client(prov).chat.completions.create(
                         model=m, messages=messages, **sampling,
-                        max_tokens=max_tokens, extra_body=self._extra_body(m))
-                    text = r.choices[0].message.content or ""
+                        max_tokens=max_tokens, extra_body=self._extra_body(m),
+                        timeout=call_timeout)
+                    choices = getattr(r, "choices", None) or []
+                    if not choices:
+                        raise EmptyReply("empty response (no choices returned)")
+                    choice = choices[0]
+                    finish_reason = getattr(choice, "finish_reason", None)
+                    msg_obj = getattr(choice, "message", None)
+                    if msg_obj is None:
+                        raise EmptyReply(f"empty response (message is None, finish_reason={finish_reason})")
+                    refusal = getattr(msg_obj, "refusal", None)
+                    if refusal:
+                        raise ContentBlocked(
+                            f"model refused request (finish_reason={finish_reason}): {str(refusal)[:500]}")
+                    if finish_reason == "content_filter":
+                        raise ContentBlocked("content blocked by upstream filter (finish_reason=content_filter)")
+                    raw_text = getattr(msg_obj, "content", None)
+                    text = (raw_text if isinstance(raw_text, str) else str(raw_text)) if raw_text is not None else ""
                     if not text.strip():
-                        raise EmptyReply(f"empty response (finish_reason={r.choices[0].finish_reason})")
-                    u = r.usage
+                        raise EmptyReply(f"empty response (finish_reason={finish_reason})")
+                    u = getattr(r, "usage", None)
                     ti, to = getattr(u, "prompt_tokens", None), getattr(u, "completion_tokens", None)
                     sec = round(time.perf_counter() - t, 2)
                     usage.log(prov.name, m, role, True, latency_s=sec, tokens_in=ti, tokens_out=to,
@@ -202,23 +328,72 @@ class VLMClient:
                     _breaker_record(prov.name, True)
                     return VLMReply(text, m, sec, ti, to)
                 except Exception as e:
-                    etype, code, transient = _classify(e)
+                    sec = round(time.perf_counter() - t, 2)
+                    details = _extract_error_details(e)
+                    etype, code, transient = _classify(e, multi_provider=multi_provider)
+                    last_transient, last_kind = transient, etype
+                    req_info = " ".join(f"{k}={v}" for k, v in details["req_ids"].items())
+                    body_text = details["body"]
+                    err_line = (
+                        f"{prov.name}/{m}: {etype}"
+                        f"{' HTTP ' + str(code) if code is not None else ''}"
+                        f" [{details['exc_type']}]"
+                        f"{' (' + req_info + ')' if req_info else ''}"
+                        f": {details['message']}"
+                    )
+                    if body_text and body_text not in details["message"]:
+                        err_line += f" | body={body_text}"
+                    err_line = err_line[:MAX_ERROR_BODY_CHARS]
+                    logger.warning(
+                        "VLM call failed (%s/%s role=%s latency=%.2fs status=%s req=%s exc=%s kind=%s "
+                        "transient=%s): message=%s body=%s",
+                        prov.name, m, role, sec, code, req_info or "-", details["exc_type"],
+                        etype, transient, details["message"], body_text or "-",
+                    )
                     usage.log(prov.name, m, role, False, error_type=etype, http_status=code,
-                              latency_s=round(time.perf_counter() - t, 2))
-                    errors.append(f"{prov.name}/{m}: {etype}{' ' + str(code) if code else ''}: {str(e)[:160]}")
-                    if etype in ("auth_or_quota", "rate_limit"):
+                              error_message=err_line, response_body=body_text or None, latency_s=sec)
+                    errors.append(err_line)
+                    if etype in ("rate_limit", "auth_or_quota"):
                         i = self._key_idx.get(prov.name, 0)
-                        if i + 1 < len(self._keys[prov.name]):      # same-provider backup key, once
+                        if i + 1 < len(self._keys[prov.name]) and (ask_deadline - time.monotonic()) > 1.0:
                             self._key_idx[prov.name] = i + 1
+                            logger.info("switching to backup key for provider %s after %s", prov.name, etype)
                             continue
                     if not transient:
-                        raise ProviderError("; ".join(errors), transient=False, kind="permanent")
+                        raise ProviderError("; ".join(errors), transient=False, kind=etype)
+                    # Record provider outage failures per failed attempt so breaker trips after BREAKER_FAILS.
+                    if etype != "auth_or_quota" and etype != "model_not_found":
+                        _breaker_record(prov.name, False)
+                    if etype == "content_safety_unavailable":
+                        # Upstream screening outage: avoid pointless inner retries or backup-key loops.
+                        break
+                    if etype in ("auth_or_quota", "model_not_found") and multi_provider:
+                        break
+                    if _breaker_open(prov.name):
+                        logger.warning("circuit_open for provider %s after %d consecutive failures",
+                                       prov.name, BREAKER_FAILS)
+                        break
                     attempt += 1
                     if attempt <= n_retry:
-                        time.sleep(min(2 * attempt, 6))
-            _breaker_record(prov.name, False)
+                        sleep_s = min(2 * attempt, 6)
+                        if ask_deadline - time.monotonic() <= sleep_s + 1.0:
+                            budget_exhausted = True
+                            break
+                        time.sleep(sleep_s)
+            if budget_exhausted:
+                break
         if len(route) == 1:
-            raise ProviderError("model call failed: " + "; ".join(errors[-3:]))
+            if breaker_skipped:
+                raise ProviderError("model call skipped: " + "; ".join(errors[-3:]),
+                                    transient=False, kind="circuit_open")
+            if budget_exhausted and not last_transient:
+                raise ProviderError("model call failed: " + "; ".join(errors[-3:]),
+                                    transient=False, kind=last_kind)
+            raise ProviderError("model call failed: " + "; ".join(errors[-3:]),
+                                transient=last_transient, kind=last_kind)
+        if breaker_skipped == len(route):
+            raise ProviderError("all providers skipped (circuit_open): " + "; ".join(errors[-6:]),
+                                transient=False, kind="circuit_open")
         raise AllProvidersFailed("all providers failed: " + "; ".join(errors[-6:]))
 
 

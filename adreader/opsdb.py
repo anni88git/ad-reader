@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     error_kind TEXT,                      -- transient | permanent | all_providers_failed
     worker TEXT,
     heartbeat_at REAL,
+    attempt_started_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     completed_at REAL
@@ -43,6 +44,8 @@ CREATE TABLE IF NOT EXISTS usage (
     ok INTEGER NOT NULL,
     error_type TEXT,
     http_status INTEGER,
+    error_message TEXT,
+    response_body TEXT,
     latency_s REAL,
     tokens_in INTEGER,
     tokens_out INTEGER,
@@ -53,6 +56,18 @@ CREATE TABLE IF NOT EXISTS workers (name TEXT PRIMARY KEY, pid INTEGER, last_see
 """
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    _ensure_column(conn, "jobs", "attempt_started_at", "REAL")
+    _ensure_column(conn, "usage", "error_message", "TEXT")
+    _ensure_column(conn, "usage", "response_body", "TEXT")
+
+
 def connect(path: Path | None = None) -> sqlite3.Connection:
     p = Path(path or OPS_DB)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -61,4 +76,5 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
