@@ -12,8 +12,9 @@ numpy>=1.26
 tokenizers>=0.19
 huggingface_hub>=0.23
 
-# --- VLM client (OpenAI-compatible: DashScope / vLLM on Kaggle) ---
+# --- VLM client (OpenAI-compatible: NVIDIA / DashScope / vLLM on Kaggle) ---
 openai>=1.40
+httpx>=0.27          # imported directly in adreader/vlm.py (openai 3.x depends on httpx2, not httpx)
 
 # --- Schema, validation, matching ---
 pydantic>=2.6
