@@ -108,8 +108,8 @@ CLOUDFLARE_ACCOUNT_ID = "..."
 OPENROUTER_API_KEY = "sk-or-v1-..."          # optional fallback: free tier (50 req/day)
 ```
 
-Fallback chain order is defined in `config/providers.json` (`nvidia-trial` → `nvidia-omni` →
-`groq-fallback` → `zai-glm` → `cloudflare-scout` → `openrouter-free` → local OCR-only fallback).
+Fallback chain order is defined in `config/providers.json` (`nvidia-trial` → `groq-fallback` →
+`zai-glm` → `cloudflare-scout` → `openrouter-free` → local OCR-only fallback).
 Providers without API keys are skipped automatically; unvalidated fallbacks are flagged in
 `record_flags` until scored on `set50`. If all AI providers are temporarily unavailable or
 rate-limited, jobs defer cleanly for up to 10 minutes before completing with a review-only

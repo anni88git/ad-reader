@@ -146,9 +146,11 @@ def _apply_env_overrides(items: list[Provider]) -> list[Provider]:
     vlm_ver = os.getenv("VLM_VERIFIER_MODEL")
     for pr in items:
         if pr.name.startswith("nvidia") and nv_ver:
-            pr.verifier_model = nv_ver.strip() or None
+            nv_clean = nv_ver.strip()
+            pr.verifier_model = None if (not nv_clean or nv_clean == pr.model) else nv_clean
         elif vlm_ver and not pr.verifier_model:
-            pr.verifier_model = vlm_ver.strip() or None
+            vlm_clean = vlm_ver.strip()
+            pr.verifier_model = None if (not vlm_clean or vlm_clean == pr.model) else vlm_clean
     return items
 
 

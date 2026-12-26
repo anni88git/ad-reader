@@ -612,7 +612,7 @@ def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
     from adreader import config
     loaded = providers.load_providers()
     assert [p.name for p in loaded] == [
-        "nvidia-trial", "nvidia-omni", "groq-fallback", "zai-glm", "cloudflare-scout", "openrouter-free"
+        "nvidia-trial", "groq-fallback", "zai-glm", "cloudflare-scout", "openrouter-free"
     ]
     assert all(p.verifier_model is None for p in loaded)
     assert [p.name for p in loaded if p.validated] == ["nvidia-trial"]
@@ -622,7 +622,7 @@ def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     chain, skipped = providers.production_chain(loaded)
     assert [p.name for p in chain] == ["nvidia-trial"]
-    assert not any("hf-fallback" in p.name for p in loaded)
+    assert not any("hf-fallback" in p.name or "nvidia-omni" in p.name for p in loaded)
 
     # Enable unvalidated providers -> still skipped if keys or URL vars are unset
     monkeypatch.setenv("ALLOW_UNVALIDATED_PROVIDERS", "1")
@@ -630,7 +630,7 @@ def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
     monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-tok")
     loaded2 = providers.load_providers()
     chain2, skipped2 = providers.production_chain(loaded2)
-    assert [p.name for p in chain2] == ["nvidia-trial", "nvidia-omni", "groq-fallback"]
+    assert [p.name for p in chain2] == ["nvidia-trial", "groq-fallback"]
     assert any("CLOUDFLARE_ACCOUNT_ID" in s for s in skipped2)
 
     # Setting CLOUDFLARE_ACCOUNT_ID expands ${CLOUDFLARE_ACCOUNT_ID} and enables cloudflare-scout
@@ -649,6 +649,23 @@ def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
     assert config.vlm_config().model == "@cf/meta/llama-4-scout-17b-16e-instruct"
     monkeypatch.setenv("VLM_BACKEND", "openrouter")
     assert config.vlm_config().model == "nvidia/nemotron-3.5-super-vl:free"
+
+
+def test_coerce_handles_list_category_attributes(env):
+    from adreader.extract import coerce
+    raw = coerce({
+        "brand": {"value": "Kia", "evidence": "Kia"},
+        "category_attributes": [
+            {"name": "fuel_type", "value": "Hybrid", "evidence": "Hybrid"},
+            {"mileage": {"value": "19 kmpl", "evidence": "19 kmpl"}},
+            "garbage",
+            {"value": "unnamed"},
+        ],
+    })
+    assert raw.brand.value == "Kia"
+    assert raw.category_attributes["fuel_type"].value == "Hybrid"
+    assert raw.category_attributes["mileage"].value == "19 kmpl"
+    assert len(raw.category_attributes) == 2
 
 
 def test_env_overrides_providers_json_verifier(env, tmp_path, monkeypatch):

@@ -19,24 +19,6 @@
     "notes": "Primary NVIDIA API Catalog endpoint (testing/evaluation terms only; verifier disabled to avoid hangs)"
   },
   {
-    "name": "nvidia-omni",
-    "group": "nvidia",
-    "base_url": "https://integrate.api.nvidia.com/v1",
-    "api_key_env": "NVIDIA_API_KEY",
-    "backup_key_env": "NVIDIA_API_KEY_BACKUP",
-    "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    "verifier_model": null,
-    "validated": false,
-    "production_terms_ok": false,
-    "extra_body": {"chat_template_kwargs": {"enable_thinking": false}},
-    "max_tokens": 6000,
-    "max_side": 2048,
-    "jpeg_quality": 92,
-    "prompt_profile": "full",
-    "json_mode": false,
-    "notes": "Secondary NVIDIA model; shares group 'nvidia' (if both hit 503 content safety, group opens 600 s)"
-  },
-  {
     "name": "groq-fallback",
     "base_url": "https://api.groq.com/openai/v1",
     "api_key_env": "GROQ_API_KEY",

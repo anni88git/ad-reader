@@ -297,12 +297,31 @@ def coerce(data: dict) -> RawExtraction:
             dealers.append(RawDealer(name=_s(d.get("name")), area=_s(d.get("area")), city=_s(d.get("city")),
                                      phones=strs(d.get("phones")), evidence=_s(d.get("evidence"))))
     attrs = {}
-    for k, v in (data.get("category_attributes") or {}).items():
-        if k.startswith("<"):
-            continue
-        e = _ev(v)
-        if e.value not in (None, "", []):
-            attrs[str(k)] = e
+    raw_attrs = data.get("category_attributes")
+    if isinstance(raw_attrs, dict):
+        for k, v in raw_attrs.items():
+            k_s = str(k)
+            if k_s.startswith("<"):
+                continue
+            e = _ev(v)
+            if e.value not in (None, "", []):
+                attrs[k_s] = e
+    elif isinstance(raw_attrs, list):
+        for item in raw_attrs:
+            if not isinstance(item, dict):
+                continue
+            name = _s(item.get("name") or item.get("key") or item.get("attribute"))
+            if name and not name.startswith("<"):
+                e = _ev(item)
+                if e.value not in (None, "", []):
+                    attrs[name] = e
+            elif len(item) == 1:
+                k, v = next(iter(item.items()))
+                k_s = str(k)
+                if not k_s.startswith("<") and k_s not in ("value", "evidence", "english", "name", "key", "attribute"):
+                    e = _ev(v)
+                    if e.value not in (None, "", []):
+                        attrs[k_s] = e
     return RawExtraction(
         language=strs(data.get("language")),
         brand=_ev(data.get("brand")), product=_ev(data.get("product")),
