@@ -68,8 +68,13 @@ class Provider:
 
 def _default_from_env() -> list[Provider]:
     cfg = vlm_config()
-    env = {"nvidia": ("NVIDIA_API_KEY", "NVIDIA_API_KEY_BACKUP"), "dashscope": ("DASHSCOPE_API_KEY", None),
-           "local": ("LOCAL_API_KEY", None)}.get(cfg.backend, ("NVIDIA_API_KEY", None))
+    env = {
+        "nvidia": ("NVIDIA_API_KEY", "NVIDIA_API_KEY_BACKUP"),
+        "gemini": ("GEMINI_API_KEY", None),
+        "openai": ("OPENAI_API_KEY", None),
+        "dashscope": ("DASHSCOPE_API_KEY", None),
+        "local": ("LOCAL_API_KEY", None),
+    }.get(cfg.backend, ("NVIDIA_API_KEY", None))
     nvidia = cfg.backend == "nvidia"
     return [Provider(
         name=f"{cfg.backend}{'-trial' if nvidia else ''}", base_url=cfg.base_url, api_key_env=env[0],

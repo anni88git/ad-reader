@@ -534,3 +534,52 @@ def test_retry_resets_attempt_state_and_preserves_created_at(env):
     assert r["next_attempt_at"] is None and r["error_kind"] is None
     assert r["last_error"] is None and r["attempt_started_at"] is None
     assert r["created_at"] == created
+
+
+def test_timeout_uses_openai_timeout_type(env):
+    import openai
+    c = VLMClient(providers=_single_prov())
+    assert isinstance(c.http_timeout, openai.Timeout)
+    built = vlm._build_timeout(52.0)
+    assert isinstance(built, openai.Timeout)
+    assert (built.connect, built.read, built.write, built.pool) == (10.0, 52.0, 15.0, 10.0)
+
+
+def test_extra_body_only_for_nemotron(env):
+    c = VLMClient(providers=_single_prov())
+    assert c._extra_body("nvidia/nemotron-3.5-super-vl-120b-a12b") == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+    assert c._extra_body("gemini-2.5-flash") == {}
+    assert c._extra_body("gpt-4.1") == {}
+    assert c._extra_body("qwen3-vl-plus") == {}
+
+
+@pytest.mark.parametrize("exc", [TypeError("Invalid timeout"), HTTPErr(422)])
+def test_multi_provider_failover_on_validation_error(env, exc):
+    api = FakeAPI({("A", 0): [exc], ("A", 1): [exc], "B": ["ok"]})
+    r = client(api, provs()).ask([IMG], "x")
+    assert r.model == "b-extractor"
+
+
+def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
+    from adreader import config
+    loaded = providers.load_providers()
+    assert [p.name for p in loaded] == ["nvidia-trial", "gemini-fallback", "openai-fallback"]
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-test")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ALLOW_UNVALIDATED_PROVIDERS", raising=False)
+    chain, skipped = providers.production_chain(loaded)
+    assert [p.name for p in chain] == ["nvidia-trial"]
+    assert len(skipped) == 2
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gm-test")
+    monkeypatch.setenv("ALLOW_UNVALIDATED_PROVIDERS", "1")
+    chain2, _ = providers.production_chain(loaded)
+    assert [p.name for p in chain2] == ["nvidia-trial", "gemini-fallback"]
+
+    monkeypatch.setenv("VLM_BACKEND", "gemini")
+    assert config.vlm_config().model == "gemini-2.5-flash"
+    monkeypatch.setenv("VLM_BACKEND", "openai")
+    assert config.vlm_config().model == "gpt-4.1"

@@ -46,6 +46,22 @@ def vlm_config() -> VLMConfig:
             verifier_model=os.getenv("NVIDIA_VERIFIER_MODEL") or None,
             backup_api_key=os.getenv("NVIDIA_API_KEY_BACKUP", ""),
         )
+    if backend == "gemini":
+        return VLMConfig(
+            backend=backend,
+            base_url=os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"),
+            api_key=os.getenv("GEMINI_API_KEY", ""),
+            model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            verifier_model=os.getenv("GEMINI_VERIFIER_MODEL") or "gemini-2.5-pro",
+        )
+    if backend == "openai":
+        return VLMConfig(
+            backend=backend,
+            base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            api_key=os.getenv("OPENAI_API_KEY", ""),
+            model=os.getenv("OPENAI_MODEL", "gpt-4.1"),
+            verifier_model=os.getenv("OPENAI_VERIFIER_MODEL") or "gpt-4.1-mini",
+        )
     if backend == "dashscope":
         return VLMConfig(
             backend=backend,
@@ -62,4 +78,4 @@ def vlm_config() -> VLMConfig:
             model=os.getenv("LOCAL_MODEL", "Qwen/Qwen3-VL-8B-Instruct"),
             verifier_model=os.getenv("LOCAL_VERIFIER_MODEL") or None,
         )
-    raise ValueError(f"Unknown VLM_BACKEND={backend!r} (use 'nvidia', 'local' or 'dashscope')")
+    raise ValueError(f"Unknown VLM_BACKEND={backend!r} (use 'nvidia', 'gemini', 'openai', 'local' or 'dashscope')")

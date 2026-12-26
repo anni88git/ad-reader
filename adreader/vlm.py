@@ -10,9 +10,8 @@ import re
 import time
 from dataclasses import dataclass
 
-import httpx
 import numpy as np
-from openai import OpenAI
+from openai import APIConnectionError, APITimeoutError, OpenAI, Timeout as OpenAITimeout
 
 from . import preprocess as pp
 from .config import VLMConfig, vlm_config
@@ -68,8 +67,8 @@ def _clamp_timeout(raw: float) -> float:
     return max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, float(raw)))
 
 
-def _build_timeout(read_s: float) -> httpx.Timeout:
-    return httpx.Timeout(
+def _build_timeout(read_s: float) -> OpenAITimeout:
+    return OpenAITimeout(
         connect=CONNECT_TIMEOUT_S,
         read=float(read_s),
         write=WRITE_TIMEOUT_S,
@@ -137,17 +136,17 @@ def _classify(e: Exception, multi_provider: bool = False) -> tuple[str, int | No
     if code == 415:
         return "unsupported_media_type", code, False
     if code == 422:
-        return "validation_error", code, False
+        return "validation_error", code, bool(multi_provider)
     if code is not None:
         return "bad_request", code, False
-    if "Timeout" in name or isinstance(e, (TimeoutError, httpx.TimeoutException)):
+    if "Timeout" in name or isinstance(e, (TimeoutError, APITimeoutError)):
         return "timeout", None, True
-    if "Connection" in name or isinstance(e, (ConnectionError, httpx.NetworkError)):
+    if "Connection" in name or isinstance(e, (ConnectionError, APIConnectionError)):
         return "connection", None, True
     if isinstance(e, EmptyReply):
         return "empty_reply", None, True
     if isinstance(e, (ValueError, TypeError)) or "Validation" in name:
-        return "validation_error", None, False
+        return "validation_error", None, bool(multi_provider)
     return name, None, False
 
 
@@ -229,10 +228,9 @@ class VLMClient:
         return self._clients[k]
 
     def _extra_body(self, model: str) -> dict:
-        # Reasoning models spend the whole token budget "thinking" and return empty content
-        # for extraction tasks; we want direct, deterministic transcription instead.
-        m = model.lower()
-        if "nemotron" in m or "qwen3" in m:
+        # NVIDIA Nemotron reasoning models spend the token budget "thinking" and return empty
+        # content for extraction tasks; Gemini / OpenAI / other endpoints must not receive this.
+        if "nemotron" in model.lower():
             return {"chat_template_kwargs": {"enable_thinking": False}}
         return {}
 
@@ -300,7 +298,7 @@ class VLMClient:
                     call_timeout = _build_timeout(min(self.timeout_s, remaining))
                     r = self._client(prov).chat.completions.create(
                         model=m, messages=messages, **sampling,
-                        max_tokens=max_tokens, extra_body=self._extra_body(m),
+                        max_tokens=max_tokens, extra_body=self._extra_body(m) or None,
                         timeout=call_timeout)
                     choices = getattr(r, "choices", None) or []
                     if not choices:
@@ -367,7 +365,7 @@ class VLMClient:
                     if etype == "content_safety_unavailable":
                         # Upstream screening outage: avoid pointless inner retries or backup-key loops.
                         break
-                    if etype in ("auth_or_quota", "model_not_found") and multi_provider:
+                    if etype in ("auth_or_quota", "model_not_found", "validation_error") and multi_provider:
                         break
                     if _breaker_open(prov.name):
                         logger.warning("circuit_open for provider %s after %d consecutive failures",
