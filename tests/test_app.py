@@ -104,3 +104,23 @@ def test_overview_and_form_preview_render():
     at.checkbox(key=next(c.key for c in at.checkbox if c.key and ":showjson:" in c.key)).check().run()
     assert not at.exception, at.exception
     assert at.json, "JSON payload not shown"
+
+
+def test_disable_verification_skips_providers_json_verifier(tmp_path, monkeypatch):
+    import json
+    from adreader import jobs, providers
+    cfg_path = tmp_path / "providers_with_ver.json"
+    cfg_path.write_text(json.dumps([{
+        "name": "nvidia-trial",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "api_key_env": "NVIDIA_API_KEY",
+        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "verifier_model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "validated": True,
+    }]), encoding="utf-8")
+    monkeypatch.setattr(providers, "CONFIG", cfg_path)
+    monkeypatch.setenv("NVIDIA_VERIFIER_MODEL", "")
+    assert providers.load_providers()[0].verifier_model is None
+    monkeypatch.setenv("NVIDIA_VERIFIER_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+    monkeypatch.setenv("DISABLE_VERIFICATION", "1")
+    assert providers.load_providers()[0].verifier_model is None

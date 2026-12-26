@@ -35,6 +35,19 @@ class VLMConfig:
     backup_api_key: str = ""
 
 
+def verification_disabled() -> bool:
+    """True when verification (stage 3) is explicitly turned off via environment variables."""
+    if os.getenv("DISABLE_VERIFICATION", "").strip() == "1":
+        return True
+    if os.getenv("SKIP_VERIFICATION", "").strip() == "1":
+        return True
+    if os.environ.get("NVIDIA_VERIFIER_MODEL") == "":
+        return True
+    if os.environ.get("VLM_VERIFIER_MODEL") == "":
+        return True
+    return False
+
+
 def vlm_config() -> VLMConfig:
     backend = os.getenv("VLM_BACKEND", "nvidia").strip().lower()
     if backend == "nvidia":
@@ -43,7 +56,7 @@ def vlm_config() -> VLMConfig:
             base_url=os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1"),
             api_key=os.getenv("NVIDIA_API_KEY", ""),
             model=os.getenv("NVIDIA_MODEL", ""),
-            verifier_model=os.getenv("NVIDIA_VERIFIER_MODEL") or None,
+            verifier_model=None if verification_disabled() else (os.getenv("NVIDIA_VERIFIER_MODEL") or None),
             backup_api_key=os.getenv("NVIDIA_API_KEY_BACKUP", ""),
         )
     if backend == "groq":
@@ -52,7 +65,15 @@ def vlm_config() -> VLMConfig:
             base_url=os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
             api_key=os.getenv("GROQ_API_KEY", ""),
             model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
-            verifier_model=os.getenv("GROQ_VERIFIER_MODEL") or None,
+            verifier_model=None if verification_disabled() else (os.getenv("GROQ_VERIFIER_MODEL") or None),
+        )
+    if backend == "hf":
+        return VLMConfig(
+            backend=backend,
+            base_url=os.getenv("HF_BASE_URL", "https://router.huggingface.co/v1"),
+            api_key=os.getenv("HF_TOKEN", ""),
+            model=os.getenv("HF_MODEL", "Qwen/Qwen2.5-VL-72B-Instruct"),
+            verifier_model=None if verification_disabled() else (os.getenv("HF_VERIFIER_MODEL") or None),
         )
     if backend == "gemini":
         return VLMConfig(
@@ -60,7 +81,7 @@ def vlm_config() -> VLMConfig:
             base_url=os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/"),
             api_key=os.getenv("GEMINI_API_KEY", ""),
             model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-            verifier_model=os.getenv("GEMINI_VERIFIER_MODEL") or "gemini-2.5-pro",
+            verifier_model=None if verification_disabled() else (os.getenv("GEMINI_VERIFIER_MODEL") or "gemini-2.5-pro"),
         )
     if backend == "openai":
         return VLMConfig(
@@ -68,7 +89,7 @@ def vlm_config() -> VLMConfig:
             base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
             api_key=os.getenv("OPENAI_API_KEY", ""),
             model=os.getenv("OPENAI_MODEL", "gpt-4.1"),
-            verifier_model=os.getenv("OPENAI_VERIFIER_MODEL") or "gpt-4.1-mini",
+            verifier_model=None if verification_disabled() else (os.getenv("OPENAI_VERIFIER_MODEL") or "gpt-4.1-mini"),
         )
     if backend == "dashscope":
         return VLMConfig(
@@ -76,7 +97,7 @@ def vlm_config() -> VLMConfig:
             base_url=os.getenv("DASHSCOPE_BASE_URL", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
             api_key=os.getenv("DASHSCOPE_API_KEY", ""),
             model=os.getenv("DASHSCOPE_MODEL", "qwen3-vl-plus"),
-            verifier_model=os.getenv("DASHSCOPE_VERIFIER_MODEL") or None,
+            verifier_model=None if verification_disabled() else (os.getenv("DASHSCOPE_VERIFIER_MODEL") or None),
         )
     if backend == "local":
         return VLMConfig(
@@ -84,6 +105,6 @@ def vlm_config() -> VLMConfig:
             base_url=os.getenv("LOCAL_BASE_URL", "http://localhost:8000/v1"),
             api_key=os.getenv("LOCAL_API_KEY", "not-needed"),
             model=os.getenv("LOCAL_MODEL", "Qwen/Qwen3-VL-8B-Instruct"),
-            verifier_model=os.getenv("LOCAL_VERIFIER_MODEL") or None,
+            verifier_model=None if verification_disabled() else (os.getenv("LOCAL_VERIFIER_MODEL") or None),
         )
-    raise ValueError(f"Unknown VLM_BACKEND={backend!r} (use 'nvidia', 'gemini', 'openai', 'local' or 'dashscope')")
+    raise ValueError(f"Unknown VLM_BACKEND={backend!r} (use 'nvidia', 'groq', 'hf', 'gemini', 'openai', 'local' or 'dashscope')")

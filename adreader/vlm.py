@@ -3,6 +3,8 @@ Kaggle, DashScope). Handles image encoding, 'thinking' switches, retries and rob
 from __future__ import annotations
 
 import base64
+import datetime as dt
+import email.utils
 import json
 import logging
 import os
@@ -14,7 +16,7 @@ import numpy as np
 from openai import APIConnectionError, APITimeoutError, OpenAI, Timeout as OpenAITimeout
 
 from . import preprocess as pp
-from .config import VLMConfig, vlm_config
+from .config import VLMConfig, verification_disabled, vlm_config
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,13 @@ MAX_ERROR_BODY_CHARS = 2048
 
 NVIDIA_SAFETY_UNAVAILABLE_MSG = "content safety screening is temporarily unavailable"
 
+GROQ_MAX_SIDE = 1024
+GROQ_JPEG_QUALITY = 80
+GROQ_MAX_TOKENS_EXTRACT = 1500
+MIN_RATE_LIMIT_WAIT_S = 20.0
+TPM_RATE_LIMIT_WAIT_S = 25.0
+MAX_RETRY_AFTER_S = 60.0
+
 
 @dataclass
 class VLMReply:
@@ -44,15 +53,17 @@ class VLMReply:
 class ProviderError(RuntimeError):
     """A model call failed. `transient` errors (timeout, rate limit, 5xx, empty reply) are worth
     retrying later; permanent ones (bad request, content block, validation, unknown) are not."""
-    def __init__(self, msg: str, transient: bool = True, kind: str = "transient"):
+    def __init__(self, msg: str, transient: bool = True, kind: str = "transient",
+                 retry_after_s: float | None = None):
         super().__init__(msg)
         self.transient = transient
         self.kind = kind
+        self.retry_after_s = retry_after_s
 
 
 class AllProvidersFailed(ProviderError):
-    def __init__(self, msg: str):
-        super().__init__(msg, transient=True, kind="all_providers_failed")
+    def __init__(self, msg: str, retry_after_s: float | None = None):
+        super().__init__(msg, transient=True, kind="all_providers_failed", retry_after_s=retry_after_s)
 
 
 class EmptyReply(RuntimeError):
@@ -76,14 +87,51 @@ def _build_timeout(read_s: float) -> OpenAITimeout:
     )
 
 
+def _parse_retry_after(headers) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date), clamped to [1, MAX_RETRY_AFTER_S]."""
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    raw = None
+    for key in ("retry-after", "Retry-After"):
+        raw = headers.get(key)
+        if raw:
+            break
+    if not raw:
+        return None
+    s = str(raw).strip()
+    try:
+        secs = float(s)
+    except ValueError:
+        try:
+            parsed = email.utils.parsedate_to_datetime(s)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            secs = (parsed - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        except (TypeError, ValueError):
+            return None
+    return max(1.0, min(MAX_RETRY_AFTER_S, secs))
+
+
+def _is_groq_provider(prov) -> bool:
+    return "groq" in (prov.name or "").lower() or "api.groq.com" in (prov.base_url or "").lower()
+
+
+def _is_request_too_large_429(code: int | None, message: str, body: str) -> bool:
+    if code != 429:
+        return False
+    combined = f"{message} {body}".lower()
+    return any(tok in combined for tok in ("request too large", "tokens per minute", "tpm", "on_demand"))
+
+
 def _extract_error_details(e: Exception) -> dict:
-    """Pull raw HTTP status, request IDs, exception text, and bounded upstream body (<= ~2 KB)."""
+    """Pull raw HTTP status, request IDs, Retry-After, exception text, and bounded body (<= ~2 KB)."""
     code = getattr(e, "status_code", None)
     resp = getattr(e, "response", None)
     req_ids: dict[str, str] = {}
     headers = getattr(resp, "headers", None)
+    retry_after_s = _parse_retry_after(headers)
     if headers is not None and hasattr(headers, "get"):
-        for h in ("x-request-id", "nvcf-reqid", "nvcf-status"):
+        for h in ("x-request-id", "nvcf-reqid", "nvcf-status", "retry-after"):
             val = headers.get(h)
             if val:
                 req_ids[h] = str(val)
@@ -106,6 +154,7 @@ def _extract_error_details(e: Exception) -> dict:
     return {
         "status_code": code,
         "req_ids": req_ids,
+        "retry_after_s": retry_after_s,
         "body": body,
         "message": message,
         "exc_type": type(e).__name__,
@@ -242,6 +291,8 @@ class VLMClient:
         if model is None or model == p0.model:
             role = "extract"
         elif model == p0.verifier_model:
+            if verification_disabled():
+                return []
             role = "verify"
         else:
             return [(p0, model, "other")]
@@ -252,27 +303,36 @@ class VLMClient:
                 out.append((p, m, role))
         return out
 
+    def _build_messages(self, images: list[np.ndarray], prompt: str, system: str | None,
+                        max_side: int, quality: int = 92) -> list[dict]:
+        content = []
+        for img in images:
+            b64 = base64.b64encode(pp.to_jpeg_bytes(img, max_long_side=max_side, quality=quality)).decode()
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+        content.append({"type": "text", "text": prompt})
+        return ([{"role": "system", "content": system}] if system else []) + \
+               [{"role": "user", "content": content}]
+
     def ask(self, images: list[np.ndarray], prompt: str, system: str | None = None,
             model: str | None = None, max_tokens: int = 4096, max_side: int = 2048,
             retries: int | None = None, deadline: float | None = None) -> VLMReply:
         from . import usage
-        content = []
-        for img in images:
-            b64 = base64.b64encode(pp.to_jpeg_bytes(img, max_long_side=max_side)).decode()
-            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-        content.append({"type": "text", "text": prompt})
-        messages = ([{"role": "system", "content": system}] if system else []) + \
-                   [{"role": "user", "content": content}]
         n_retry = self.retries if retries is None else min(retries, self.retries)
         ask_deadline = deadline if deadline is not None else (time.monotonic() + self.ask_budget_s)
         errors: list[str] = []
         route = self._route(model)
+        if not route:
+            raise ProviderError("verification disabled (no verifier route)",
+                                transient=False, kind="verification_disabled")
         multi_provider = len(route) > 1
         breaker_skipped = 0
         budget_exhausted = False
         last_transient = True
         last_kind = "transient"
-        for prov, m, role in route:
+        last_retry_after: float | None = None
+        msg_cache: dict[tuple[int, int], list[dict]] = {}
+        for idx, (prov, m, role) in enumerate(route):
+            has_next_provider = idx + 1 < len(route)
             if _breaker_open(prov.name):
                 rem = max(0, int(_BREAKER[prov.name][1] - time.time()))
                 msg = (f"{prov.name}: skipped (circuit_open after {BREAKER_FAILS} consecutive failures; "
@@ -281,6 +341,15 @@ class VLMClient:
                 errors.append(msg)
                 breaker_skipped += 1
                 continue
+            # Lower token footprint on Groq free-tier to stay under TPM / request-size limits.
+            is_groq = _is_groq_provider(prov)
+            eff_max_side = min(max_side, GROQ_MAX_SIDE) if is_groq else max_side
+            eff_quality = GROQ_JPEG_QUALITY if is_groq else 92
+            eff_max_tokens = min(max_tokens, GROQ_MAX_TOKENS_EXTRACT) if (is_groq and role == "extract") else max_tokens
+            cache_key = (eff_max_side, eff_quality)
+            if cache_key not in msg_cache:
+                msg_cache[cache_key] = self._build_messages(images, prompt, system, eff_max_side, eff_quality)
+            messages = msg_cache[cache_key]
             attempt = 0
             while attempt <= n_retry:
                 remaining = ask_deadline - time.monotonic()
@@ -298,7 +367,7 @@ class VLMClient:
                     call_timeout = _build_timeout(min(self.timeout_s, remaining))
                     r = self._client(prov).chat.completions.create(
                         model=m, messages=messages, **sampling,
-                        max_tokens=max_tokens, extra_body=self._extra_body(m) or None,
+                        max_tokens=eff_max_tokens, extra_body=self._extra_body(m) or None,
                         timeout=call_timeout)
                     choices = getattr(r, "choices", None) or []
                     if not choices:
@@ -351,7 +420,8 @@ class VLMClient:
                     usage.log(prov.name, m, role, False, error_type=etype, http_status=code,
                               error_message=err_line, response_body=body_text or None, latency_s=sec)
                     errors.append(err_line)
-                    if etype in ("rate_limit", "auth_or_quota"):
+                    too_large_429 = _is_request_too_large_429(code, details["message"], body_text)
+                    if etype in ("rate_limit", "auth_or_quota") and not too_large_429:
                         i = self._key_idx.get(prov.name, 0)
                         if i + 1 < len(self._keys[prov.name]) and (ask_deadline - time.monotonic()) > 1.0:
                             self._key_idx[prov.name] = i + 1
@@ -365,6 +435,21 @@ class VLMClient:
                     if etype == "content_safety_unavailable":
                         # Upstream screening outage: avoid pointless inner retries or backup-key loops.
                         break
+                    if etype == "rate_limit":
+                        rl_wait = details["retry_after_s"]
+                        if rl_wait is None:
+                            rl_wait = TPM_RATE_LIMIT_WAIT_S if too_large_429 else MIN_RATE_LIMIT_WAIT_S
+                        last_retry_after = rl_wait
+                        if has_next_provider:
+                            # Immediately fail over to the next provider instead of burning TPM retries.
+                            logger.info("rate_limit (429) on %s; failing over immediately to next provider",
+                                        prov.name)
+                            break
+                        if too_large_429 or rl_wait > 6.0:
+                            # Do not tight-loop inside a single TPM window; let job queue honor retry_after_s.
+                            logger.warning("rate_limit (429) on %s; backing off %.1fs (not tight-looping)",
+                                           prov.name, rl_wait)
+                            break
                     if etype in ("auth_or_quota", "model_not_found", "validation_error") and multi_provider:
                         break
                     if _breaker_open(prov.name):
@@ -388,11 +473,12 @@ class VLMClient:
                 raise ProviderError("model call failed: " + "; ".join(errors[-3:]),
                                     transient=False, kind=last_kind)
             raise ProviderError("model call failed: " + "; ".join(errors[-3:]),
-                                transient=last_transient, kind=last_kind)
+                                transient=last_transient, kind=last_kind, retry_after_s=last_retry_after)
         if breaker_skipped == len(route):
             raise ProviderError("all providers skipped (circuit_open): " + "; ".join(errors[-6:]),
                                 transient=False, kind="circuit_open")
-        raise AllProvidersFailed("all providers failed: " + "; ".join(errors[-6:]))
+        raise AllProvidersFailed("all providers failed: " + "; ".join(errors[-6:]),
+                                 retry_after_s=last_retry_after)
 
 
 def parse_json(text: str):

@@ -25,7 +25,7 @@ import numpy as np
 from . import ocr as ocr_mod
 from . import opsdb, usage
 from . import preprocess as pp
-from .config import DATA_DIR
+from .config import DATA_DIR, verification_disabled
 from .extract import extract
 from .db_link import safe_link_records
 from .schema import RawExtraction
@@ -291,15 +291,15 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
         check_active()
         f_ver = d / "verifier.json"
         ver, models = None, [rj["model"]]
-        want_verifier = opt.get("verifier", True)
+        want_verifier = opt.get("verifier", True) and not verification_disabled()
         if f_ver.exists():
             vj = json.loads(f_ver.read_text(encoding="utf-8"))
         elif want_verifier:
-            stage("verify")
             cl = get_client()
             if not cl.cfg.verifier_model:
                 vj = {"failed": "no verifier model configured"}
             else:
+                stage("verify")
                 try:
                     v = verify(img, cl, model=cl.cfg.verifier_model)
                     vj = {"raw": v.raw.model_dump(), "model": v.model, "seconds": v.seconds}
@@ -311,7 +311,7 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
                     vj = {"failed": f"invalid verifier reply: {e}"[:300]}
             f_ver.write_text(json.dumps(vj, ensure_ascii=False), encoding="utf-8")
         else:
-            vj = {"failed": "verifier disabled for this job"}
+            vj = {"failed": "verification disabled"}
         if vj.get("raw"):
             ver = RawExtraction.model_validate(vj["raw"])
             models.append(f"verifier: {vj['model']}")
@@ -365,6 +365,8 @@ def process_next(worker: str, client_factory=VLMClient, conn=None, job_id: int |
         err_msg = f"attempt {job['attempts']}: {e}"[:MAX_LAST_ERROR_CHARS]
         if e.transient and not final:
             wait = BACKOFF_S[min(job["attempts"] - 1, len(BACKOFF_S) - 1)]
+            if getattr(e, "retry_after_s", None):
+                wait = max(wait, min(float(e.retry_after_s), 60.0))
             if _set(c, jid, status="retrying", next_attempt_at=time.time() + wait,
                     last_error=err_msg, error_kind=e.kind):
                 logger.warning("job #%s scheduled for retry in %ss (%s): %s", jid, wait, e.kind, err_msg)

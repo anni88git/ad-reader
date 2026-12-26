@@ -5,11 +5,11 @@
     "api_key_env": "NVIDIA_API_KEY",
     "backup_key_env": "NVIDIA_API_KEY_BACKUP",
     "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "verifier_model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "verifier_model": null,
     "validated": true,
-    "validated_on": "set50 + holdout20 (nemotron 120B extractor + nano verifier)",
+    "validated_on": "set50 + holdout20 (nemotron 120B extractor)",
     "production_terms_ok": false,
-    "notes": "Primary NVIDIA API Catalog endpoint (trial terms: testing/evaluation only)"
+    "notes": "Primary NVIDIA API Catalog endpoint (verifier disabled by default to avoid >50s hangs; override via NVIDIA_VERIFIER_MODEL)"
   },
   {
     "name": "groq-fallback",
@@ -19,6 +19,16 @@
     "verifier_model": null,
     "validated": false,
     "production_terms_ok": true,
-    "notes": "Groq free-tier Qwen 3.8 27B vision fallback (Llama 4 Scout/Maverick returned 404 on this account; only one VL model available so verifier is disabled on fallback)"
+    "notes": "Groq free-tier Qwen 3.8 27B vision fallback (Llama 4 Scout/Maverick returned 404 on this account; image downscaled & max_tokens capped for TPM limits)"
+  },
+  {
+    "name": "hf-fallback",
+    "base_url": "https://router.huggingface.co/v1",
+    "api_key_env": "HF_TOKEN",
+    "model": "Qwen/Qwen2.5-VL-72B-Instruct",
+    "verifier_model": null,
+    "validated": false,
+    "production_terms_ok": true,
+    "notes": "Hugging Face Inference Router free-tier Qwen2.5-VL-72B fallback (set HF_TOKEN + ALLOW_UNVALIDATED_PROVIDERS=1)"
   }
 ]

@@ -20,7 +20,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import ROOT, vlm_config
+from .config import ROOT, verification_disabled, vlm_config
 
 CONFIG = ROOT / "config" / "providers.json"
 
@@ -71,6 +71,7 @@ def _default_from_env() -> list[Provider]:
     env = {
         "nvidia": ("NVIDIA_API_KEY", "NVIDIA_API_KEY_BACKUP"),
         "groq": ("GROQ_API_KEY", None),
+        "hf": ("HF_TOKEN", None),
         "gemini": ("GEMINI_API_KEY", None),
         "openai": ("OPENAI_API_KEY", None),
         "dashscope": ("DASHSCOPE_API_KEY", None),
@@ -86,14 +87,31 @@ def _default_from_env() -> list[Provider]:
         notes="NVIDIA API Catalog trial: free, rate-limited, terms allow testing/evaluation only" if nvidia else "")]
 
 
+def _apply_env_overrides(items: list[Provider]) -> list[Provider]:
+    """Ensure environment variables always override config/providers.json verifier settings."""
+    if verification_disabled():
+        for pr in items:
+            pr.verifier_model = None
+        return items
+    nv_ver = os.getenv("NVIDIA_VERIFIER_MODEL")
+    vlm_ver = os.getenv("VLM_VERIFIER_MODEL")
+    for pr in items:
+        if pr.name.startswith("nvidia") and nv_ver:
+            pr.verifier_model = nv_ver.strip() or None
+        elif vlm_ver and not pr.verifier_model:
+            pr.verifier_model = vlm_ver.strip() or None
+    return items
+
+
 def load_providers(path: Path | None = None) -> list[Provider]:
     p = Path(path or CONFIG)
     if not p.exists():
-        return _default_from_env()
+        return _apply_env_overrides(_default_from_env())
     items = json.loads(p.read_text(encoding="utf-8"))
     known = set(Provider.__dataclass_fields__)
-    return [Provider(**{k: v for k, v in it.items() if k in known},
-                     extra={k: v for k, v in it.items() if k not in known}) for it in items]
+    provs = [Provider(**{k: v for k, v in it.items() if k in known},
+                      extra={k: v for k, v in it.items() if k not in known}) for it in items]
+    return _apply_env_overrides(provs)
 
 
 def allow_unvalidated() -> bool:

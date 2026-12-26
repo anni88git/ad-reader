@@ -15,6 +15,7 @@ import numpy as np
 from . import normalize as nz
 from . import ocr as ocr_mod
 from . import preprocess as pp
+from .config import verification_disabled
 from .extract import extract
 from .db_link import safe_link_records
 from .schema import AdRecord, RawExtraction
@@ -62,7 +63,8 @@ def process_ad(img: np.ndarray, name: str = "", langs=ocr_mod.DEFAULT_LANGS,
         models.append("cached")
 
     verifier_raw = None
-    verifier_model = verifier_model if verifier_model is not None else client.cfg.verifier_model
+    verifier_model = None if verification_disabled() else (
+        verifier_model if verifier_model is not None else client.cfg.verifier_model)
     if verifier_model:
         try:   # independent second opinion: image only - no OCR text, no primary answer
             v = verify(img, client, model=verifier_model)

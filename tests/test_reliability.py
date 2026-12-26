@@ -64,6 +64,10 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("KEY_A2", "a2")
     monkeypatch.setenv("KEY_B", "b1")
     monkeypatch.delenv("ALLOW_UNVALIDATED_PROVIDERS", raising=False)
+    monkeypatch.delenv("DISABLE_VERIFICATION", raising=False)
+    monkeypatch.delenv("SKIP_VERIFICATION", raising=False)
+    monkeypatch.delenv("NVIDIA_VERIFIER_MODEL", raising=False)
+    monkeypatch.delenv("VLM_VERIFIER_MODEL", raising=False)
     yield tmp_path
     usage._local.conn = None
 
@@ -569,29 +573,122 @@ def test_multi_provider_failover_on_validation_error(env, exc):
 def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
     from adreader import config
     loaded = providers.load_providers()
-    assert [p.name for p in loaded] == ["nvidia-trial", "groq-fallback"]
+    assert [p.name for p in loaded] == ["nvidia-trial", "groq-fallback", "hf-fallback"]
+    assert all(p.verifier_model is None for p in loaded)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-test")
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("ALLOW_UNVALIDATED_PROVIDERS", raising=False)
     chain, skipped = providers.production_chain(loaded)
     assert [p.name for p in chain] == ["nvidia-trial"]
     assert any("groq-fallback" in s and "not validated" in s for s in skipped)
+    assert any("hf-fallback" in s and "not validated" in s for s in skipped)
 
-    # Even with ALLOW_UNVALIDATED_PROVIDERS=1, groq-fallback is skipped when GROQ_API_KEY is unset
+    # Even with ALLOW_UNVALIDATED_PROVIDERS=1, fallbacks are skipped when their keys are unset
     monkeypatch.setenv("ALLOW_UNVALIDATED_PROVIDERS", "1")
     chain_nokey, skipped_nokey = providers.production_chain(loaded)
     assert [p.name for p in chain_nokey] == ["nvidia-trial"]
     assert any("GROQ_API_KEY" in s for s in skipped_nokey)
+    assert any("HF_TOKEN" in s for s in skipped_nokey)
 
-    # With both GROQ_API_KEY and ALLOW_UNVALIDATED_PROVIDERS=1, groq-fallback is enabled
+    # Enable groq-fallback alone
     monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
-    chain_ok, skipped_ok = providers.production_chain(loaded)
-    assert [p.name for p in chain_ok] == ["nvidia-trial", "groq-fallback"]
-    assert skipped_ok == []
+    chain_groq, _ = providers.production_chain(loaded)
+    assert [p.name for p in chain_groq] == ["nvidia-trial", "groq-fallback"]
+
+    # Enable hf-fallback as third provider in chain order
+    monkeypatch.setenv("HF_TOKEN", "hf-test")
+    chain_all, skipped_all = providers.production_chain(loaded)
+    assert [p.name for p in chain_all] == ["nvidia-trial", "groq-fallback", "hf-fallback"]
+    assert skipped_all == []
 
     monkeypatch.setenv("VLM_BACKEND", "groq")
     assert config.vlm_config().model == "qwen/qwen3.8-27b"
+    monkeypatch.setenv("VLM_BACKEND", "hf")
+    assert config.vlm_config().model == "Qwen/Qwen2.5-VL-72B-Instruct"
     monkeypatch.setenv("VLM_BACKEND", "gemini")
     assert config.vlm_config().model == "gemini-2.5-flash"
     monkeypatch.setenv("VLM_BACKEND", "openai")
     assert config.vlm_config().model == "gpt-4.1"
+
+
+def test_env_overrides_providers_json_verifier(env, tmp_path, monkeypatch):
+    cfg_path = tmp_path / "providers.json"
+    cfg_path.write_text(json.dumps([{
+        "name": "nvidia-trial",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "api_key_env": "KEY_A",
+        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "verifier_model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "validated": True,
+    }]), encoding="utf-8")
+
+    # Empty string disables verification even when providers.json sets verifier_model
+    monkeypatch.setenv("NVIDIA_VERIFIER_MODEL", "")
+    assert providers.load_providers(cfg_path)[0].verifier_model is None
+
+    # Non-empty env var overrides providers.json
+    monkeypatch.setenv("NVIDIA_VERIFIER_MODEL", "custom/verifier-model")
+    assert providers.load_providers(cfg_path)[0].verifier_model == "custom/verifier-model"
+
+    # DISABLE_VERIFICATION=1 wins even over non-empty NVIDIA_VERIFIER_MODEL
+    monkeypatch.setenv("DISABLE_VERIFICATION", "1")
+    assert providers.load_providers(cfg_path)[0].verifier_model is None
+
+    # SKIP_VERIFICATION=1 also disables
+    monkeypatch.delenv("DISABLE_VERIFICATION", raising=False)
+    monkeypatch.setenv("SKIP_VERIFICATION", "1")
+    assert providers.load_providers(cfg_path)[0].verifier_model is None
+
+
+def test_429_retry_after_and_multi_provider_immediate_failover(env):
+    # Single-provider 429 with Retry-After header -> no tight-loop retry, sets retry_after_s
+    err_429 = DetailedHTTPErr(
+        429,
+        "Error code: 429 - Request too large for model qwen/qwen3.8-27b on_demand",
+        body={"error": {"message": "Request too large for model qwen/qwen3.8-27b"}},
+        headers={"retry-after": "37", "x-request-id": "req_429"},
+    )
+    api = FakeAPI({"A": [err_429]})
+    c = client(api, _single_prov())
+    with pytest.raises(ProviderError) as err:
+        c.ask([IMG], "x")
+    assert err.value.transient and err.value.kind == "rate_limit"
+    assert err.value.retry_after_s == pytest.approx(37.0)
+    assert len(api.calls) == 1          # did not tight-loop inside TPM window
+
+    # Job queue honors retry_after_s when scheduling next_attempt_at
+    jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
+    t0 = time.time()
+    j = jobs.process_next("w", client_factory=_factory(api, _single_prov()))
+    assert j["status"] == "retrying"
+    assert j["next_attempt_at"] >= t0 + 35.0
+
+    # Multi-provider 429 -> fails over immediately to B without retrying A
+    vlm._BREAKER.clear()
+    api2 = FakeAPI({("A", 0): [err_429], "B": ["ok"]})
+    c2 = client(api2, provs())
+    r = c2.ask([IMG], "x")
+    assert r.model == "b-extractor"
+    assert [x[0] for x in api2.calls] == ["A", "B"]
+
+
+def test_groq_token_footprint_downscale_and_max_tokens(env):
+    captured = {}
+    groq = [Provider(name="groq-fallback", base_url="https://api.groq.com/openai/v1",
+                     api_key_env="KEY_A", model="qwen/qwen3.8-27b", validated=True)]
+    c = VLMClient(providers=groq, retries_per_provider=0)
+
+    def create(model, messages, **kw):
+        captured["max_tokens"] = kw.get("max_tokens")
+        captured["url_len"] = len(messages[0]["content"][0]["image_url"]["url"])
+        return _reply(EXTRACT_JSON)
+
+    c._client = lambda prov: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    big_img = np.random.default_rng(0).integers(0, 255, (2000, 1500, 3), dtype=np.uint8)
+    c.ask([big_img], "x", max_tokens=12000, max_side=2048)
+    assert captured["max_tokens"] == vlm.GROQ_MAX_TOKENS_EXTRACT
+    # 1024px @ q80 should be dramatically smaller than 2000px @ q92
+    import base64
+    full_len = len(base64.b64encode(vlm.pp.to_jpeg_bytes(big_img, max_long_side=2048, quality=92)).decode())
+    assert captured["url_len"] < full_len * 0.5
