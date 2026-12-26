@@ -12,23 +12,13 @@
     "notes": "Primary NVIDIA API Catalog endpoint (trial terms: testing/evaluation only)"
   },
   {
-    "name": "gemini-fallback",
-    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-    "api_key_env": "GEMINI_API_KEY",
-    "model": "gemini-2.5-flash",
-    "verifier_model": "gemini-2.5-pro",
+    "name": "groq-fallback",
+    "base_url": "https://api.groq.com/openai/v1",
+    "api_key_env": "GROQ_API_KEY",
+    "model": "qwen/qwen3.8-27b",
+    "verifier_model": null,
     "validated": false,
     "production_terms_ok": true,
-    "notes": "OpenAI-compatible fallback; set ALLOW_UNVALIDATED_PROVIDERS=1 until benchmarked"
-  },
-  {
-    "name": "openai-fallback",
-    "base_url": "https://api.openai.com/v1",
-    "api_key_env": "OPENAI_API_KEY",
-    "model": "gpt-4.1",
-    "verifier_model": "gpt-4.1-mini",
-    "validated": false,
-    "production_terms_ok": true,
-    "notes": "OpenAI fallback; set ALLOW_UNVALIDATED_PROVIDERS=1 until benchmarked"
+    "notes": "Groq free-tier Qwen 3.8 27B vision fallback (Llama 4 Scout/Maverick returned 404 on this account; only one VL model available so verifier is disabled on fallback)"
   }
 ]

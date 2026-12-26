@@ -12,9 +12,10 @@ KIA = ROOT / "data/ads/_kia_from_screenshot.jpg"
 @pytest.fixture(autouse=True)
 def isolated_jobs(tmp_path, monkeypatch):
     """App tests must never write to the real job store or call a model API."""
-    from adreader import jobs, opsdb, usage
+    from adreader import jobs, opsdb, providers, usage
     monkeypatch.setattr(opsdb, "OPS_DB", tmp_path / "ops.sqlite")
     monkeypatch.setattr(jobs, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(providers, "CONFIG", tmp_path / "no_providers.json")
     monkeypatch.setenv("NVIDIA_VERIFIER_MODEL", "")       # cached extraction + no verifier call
     usage._local.conn = None
     yield

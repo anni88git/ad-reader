@@ -70,6 +70,7 @@ def _default_from_env() -> list[Provider]:
     cfg = vlm_config()
     env = {
         "nvidia": ("NVIDIA_API_KEY", "NVIDIA_API_KEY_BACKUP"),
+        "groq": ("GROQ_API_KEY", None),
         "gemini": ("GEMINI_API_KEY", None),
         "openai": ("OPENAI_API_KEY", None),
         "dashscope": ("DASHSCOPE_API_KEY", None),

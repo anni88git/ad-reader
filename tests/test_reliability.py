@@ -63,6 +63,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("KEY_A", "a1")
     monkeypatch.setenv("KEY_A2", "a2")
     monkeypatch.setenv("KEY_B", "b1")
+    monkeypatch.delenv("ALLOW_UNVALIDATED_PROVIDERS", raising=False)
     yield tmp_path
     usage._local.conn = None
 
@@ -550,6 +551,9 @@ def test_extra_body_only_for_nemotron(env):
     assert c._extra_body("nvidia/nemotron-3.5-super-vl-120b-a12b") == {
         "chat_template_kwargs": {"enable_thinking": False}
     }
+    assert c._extra_body("meta-llama/llama-4-scout-17b-16e-instruct") == {}
+    assert c._extra_body("meta-llama/llama-4-maverick-17b-128e-instruct") == {}
+    assert c._extra_body("qwen/qwen3.8-27b") == {}
     assert c._extra_body("gemini-2.5-flash") == {}
     assert c._extra_body("gpt-4.1") == {}
     assert c._extra_body("qwen3-vl-plus") == {}
@@ -565,20 +569,28 @@ def test_multi_provider_failover_on_validation_error(env, exc):
 def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
     from adreader import config
     loaded = providers.load_providers()
-    assert [p.name for p in loaded] == ["nvidia-trial", "gemini-fallback", "openai-fallback"]
+    assert [p.name for p in loaded] == ["nvidia-trial", "groq-fallback"]
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-test")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.delenv("ALLOW_UNVALIDATED_PROVIDERS", raising=False)
     chain, skipped = providers.production_chain(loaded)
     assert [p.name for p in chain] == ["nvidia-trial"]
-    assert len(skipped) == 2
+    assert any("groq-fallback" in s and "not validated" in s for s in skipped)
 
-    monkeypatch.setenv("GEMINI_API_KEY", "gm-test")
+    # Even with ALLOW_UNVALIDATED_PROVIDERS=1, groq-fallback is skipped when GROQ_API_KEY is unset
     monkeypatch.setenv("ALLOW_UNVALIDATED_PROVIDERS", "1")
-    chain2, _ = providers.production_chain(loaded)
-    assert [p.name for p in chain2] == ["nvidia-trial", "gemini-fallback"]
+    chain_nokey, skipped_nokey = providers.production_chain(loaded)
+    assert [p.name for p in chain_nokey] == ["nvidia-trial"]
+    assert any("GROQ_API_KEY" in s for s in skipped_nokey)
 
+    # With both GROQ_API_KEY and ALLOW_UNVALIDATED_PROVIDERS=1, groq-fallback is enabled
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
+    chain_ok, skipped_ok = providers.production_chain(loaded)
+    assert [p.name for p in chain_ok] == ["nvidia-trial", "groq-fallback"]
+    assert skipped_ok == []
+
+    monkeypatch.setenv("VLM_BACKEND", "groq")
+    assert config.vlm_config().model == "qwen/qwen3.8-27b"
     monkeypatch.setenv("VLM_BACKEND", "gemini")
     assert config.vlm_config().model == "gemini-2.5-flash"
     monkeypatch.setenv("VLM_BACKEND", "openai")

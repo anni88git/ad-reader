@@ -46,6 +46,14 @@ def vlm_config() -> VLMConfig:
             verifier_model=os.getenv("NVIDIA_VERIFIER_MODEL") or None,
             backup_api_key=os.getenv("NVIDIA_API_KEY_BACKUP", ""),
         )
+    if backend == "groq":
+        return VLMConfig(
+            backend=backend,
+            base_url=os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+            api_key=os.getenv("GROQ_API_KEY", ""),
+            model=os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b"),
+            verifier_model=os.getenv("GROQ_VERIFIER_MODEL") or None,
+        )
     if backend == "gemini":
         return VLMConfig(
             backend=backend,
