@@ -1,6 +1,7 @@
 [
   {
     "name": "nvidia-trial",
+    "group": "nvidia",
     "base_url": "https://integrate.api.nvidia.com/v1",
     "api_key_env": "NVIDIA_API_KEY",
     "backup_key_env": "NVIDIA_API_KEY_BACKUP",
@@ -9,7 +10,31 @@
     "validated": true,
     "validated_on": "set50 + holdout20 (nemotron 120B extractor)",
     "production_terms_ok": false,
-    "notes": "Primary NVIDIA API Catalog endpoint (verifier disabled by default to avoid >50s hangs; override via NVIDIA_VERIFIER_MODEL)"
+    "extra_body": {"chat_template_kwargs": {"enable_thinking": false}},
+    "max_tokens": 12000,
+    "max_side": 2048,
+    "jpeg_quality": 92,
+    "prompt_profile": "full",
+    "json_mode": false,
+    "notes": "Primary NVIDIA API Catalog endpoint (testing/evaluation terms only; verifier disabled to avoid hangs)"
+  },
+  {
+    "name": "nvidia-omni",
+    "group": "nvidia",
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "api_key_env": "NVIDIA_API_KEY",
+    "backup_key_env": "NVIDIA_API_KEY_BACKUP",
+    "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "verifier_model": null,
+    "validated": false,
+    "production_terms_ok": false,
+    "extra_body": {"chat_template_kwargs": {"enable_thinking": false}},
+    "max_tokens": 6000,
+    "max_side": 2048,
+    "jpeg_quality": 92,
+    "prompt_profile": "full",
+    "json_mode": false,
+    "notes": "Secondary NVIDIA model; shares group 'nvidia' (if both hit 503 content safety, group opens 600 s)"
   },
   {
     "name": "groq-fallback",
@@ -19,16 +44,61 @@
     "verifier_model": null,
     "validated": false,
     "production_terms_ok": true,
-    "notes": "Groq free-tier Qwen 3.8 27B vision fallback (Llama 4 Scout/Maverick returned 404 on this account; image downscaled & max_tokens capped for TPM limits)"
+    "extra_body": {"reasoning_effort": "none"},
+    "max_tokens": 2200,
+    "max_side": 1536,
+    "jpeg_quality": 85,
+    "prompt_profile": "compact",
+    "json_mode": true,
+    "tpm": 8000,
+    "rpm": 10,
+    "rpd": 100,
+    "notes": "Groq free-tier Qwen 3.8 27B fallback (check console Limits page and adjust rpm/rpd)"
   },
   {
-    "name": "hf-fallback",
-    "base_url": "https://router.huggingface.co/v1",
-    "api_key_env": "HF_TOKEN",
-    "model": "Qwen/Qwen2.5-VL-72B-Instruct",
+    "name": "zai-glm",
+    "base_url": "https://api.z.ai/api/paas/v4",
+    "api_key_env": "ZAI_API_KEY",
+    "model": "glm-4.6v-flash",
     "verifier_model": null,
     "validated": false,
     "production_terms_ok": true,
-    "notes": "Hugging Face Inference Router free-tier Qwen2.5-VL-72B fallback (set HF_TOKEN + ALLOW_UNVALIDATED_PROVIDERS=1)"
+    "extra_body": {"thinking": {"type": "disabled"}},
+    "max_tokens": 4000,
+    "max_side": 1600,
+    "jpeg_quality": 88,
+    "prompt_profile": "compact",
+    "json_mode": true,
+    "notes": "Z.ai free tier, low concurrency (1 call at a time); China-hosted: send only public ad images"
+  },
+  {
+    "name": "cloudflare-scout",
+    "base_url": "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+    "api_key_env": "CLOUDFLARE_API_TOKEN",
+    "model": "@cf/meta/llama-4-scout-17b-16e-instruct",
+    "verifier_model": null,
+    "validated": false,
+    "production_terms_ok": true,
+    "max_tokens": 2500,
+    "max_side": 1536,
+    "jpeg_quality": 85,
+    "prompt_profile": "compact",
+    "json_mode": true,
+    "notes": "Cloudflare Workers AI free tier (10,000 neurons/day)"
+  },
+  {
+    "name": "openrouter-free",
+    "base_url": "https://openrouter.ai/api/v1",
+    "api_key_env": "OPENROUTER_API_KEY",
+    "model": "nvidia/nemotron-3.5-super-vl:free",
+    "verifier_model": null,
+    "validated": false,
+    "production_terms_ok": true,
+    "max_tokens": 4000,
+    "max_side": 1600,
+    "jpeg_quality": 88,
+    "prompt_profile": "compact",
+    "json_mode": true,
+    "notes": "Optional OpenRouter free tier (50 req/day); same Nemotron family as NVIDIA"
   }
 ]

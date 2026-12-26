@@ -151,7 +151,71 @@ def prompt_version() -> str:
     return os.getenv("EXTRACT_PROMPT_VERSION", "2").strip()
 
 
-def build_prompt(ocr: OCRResult | None, version: str | None = None) -> str:
+COMPACT_INSTRUCTIONS = """Extract the printed ad into one JSON object.
+Rules: NO guessing. Every non-null field needs verbatim "evidence" in original script.
+Prices = selling/EMI/MRP amounts ONLY (₹, Rs, रु, lakh, only, मात्र). Discounts/savings/cashback/exchange/worth -> "offers", NOT "prices". Grams/ml/km/%/years/reg nos are NOT prices.
+brand/product/model_variant/advertiser/category values in English; keep headline/sub_headline/description/offers/features/warranty/call_to_action in original script (+ "english" ONLY when non-English).
+Omit null or empty keys.
+ad_type: {ad_types}.
+category: {categories}.
+Fields (each scalar/list item = {{"value":...,"evidence":"..."}}):
+- language: [names]
+- brand, product, model_variant, advertiser, ad_type, category
+- headline, sub_headline, description, warranty, call_to_action
+- ad_message: plain English string (optional)
+- prices: [{{"amount_text":"...","label":"...","item":"..."}}]
+- offers, features, phones, emails, websites, social_handles, addresses, reference_numbers
+- dealers: [{{"name":"...","area":"...","city":"...","phones":[],"evidence":"..."}}]
+- qr_code_present, disclaimer_present: bool
+- category_attributes (names only): {cat_attrs}
+- uncertain_notes: [str]
+OCR (reference; image is primary):
+{ocr}
+"""
+
+
+def _compact_ocr_listing(ocr: OCRResult | None, max_lines: int = 60, max_chars: int = 1500) -> str:
+    if not ocr or not ocr.lines:
+        return "(none)"
+    scored = []
+    for idx, l in enumerate(ocr.lines):
+        txt = (l.norm or "").strip()
+        if not txt:
+            continue
+        has_special = any(ch in txt for ch in ("₹", "@")) or "www" in txt.lower()
+        has_digit = any(ch.isdigit() for ch in txt)
+        priority = 2 if has_special else (1 if has_digit else 0)
+        try:
+            ys = [pt[1] for pt in l.box]
+            height = max(ys) - min(ys)
+        except Exception:
+            height = 0.0
+        scored.append((priority, height, idx, l))
+    # Prioritize digits/₹/@/www, then tallest lines; restore reading order afterwards
+    top = sorted(scored, key=lambda x: (-x[0], -x[1], x[2]))[:max_lines]
+    selected = sorted(top, key=lambda x: x[2])
+    out: list[str] = []
+    total = 0
+    for _, _, orig_idx, l in selected:
+        mark = "?" if l.low_confidence else " "
+        line = f"[{orig_idx + 1:03d}]{mark} {l.norm}"
+        if total + len(line) + 1 > max_chars and out:
+            break
+        out.append(line[:max(0, max_chars - total)] if not out else line)
+        total += len(out[-1]) + 1
+    return "\n".join(out) or "(none)"
+
+
+def build_prompt(ocr: OCRResult | None, version: str | None = None, profile: str = "full") -> str:
+    if profile == "compact":
+        cat_attrs = "; ".join(f"{top}: {','.join(CATEGORY_ATTRIBUTES[g])}"
+                              for top, g in _ATTR_GROUP.items() if g in CATEGORY_ATTRIBUTES)
+        return COMPACT_INSTRUCTIONS.format(
+            ad_types="|".join(t.value for t in AdType),
+            categories="; ".join(CATEGORY_NAMES),
+            cat_attrs=cat_attrs,
+            ocr=_compact_ocr_listing(ocr),
+        )
     cat_attrs = "\n".join(f"    - {top}: {', '.join(CATEGORY_ATTRIBUTES[g])}"
                           for top, g in _ATTR_GROUP.items() if g in CATEGORY_ATTRIBUTES)
     template = INSTRUCTIONS
@@ -267,28 +331,53 @@ class ExtractionRun:
     reply_text: str
     tokens_in: int | None
     tokens_out: int | None
+    validated: bool = True
+    provider: str = ""
+
+
+def _validate_extraction_reply(text: str) -> None:
+    """In-loop validator run inside VLMClient.ask so invalid JSON triggers provider failover."""
+    data = parse_json(text)
+    if not isinstance(data, dict):
+        raise ValueError("Model did not return a JSON object")
+
+    def _has_val(key: str) -> bool:
+        v = data.get(key)
+        if isinstance(v, dict):
+            val = v.get("value")
+            return val not in (None, "", [])
+        return v not in (None, "", [])
+
+    if not (_has_val("brand") or _has_val("headline") or _has_val("category")):
+        raise ValueError("JSON missing all of brand, headline, and category")
 
 
 def extract(img: np.ndarray, ocr: OCRResult | None, client: VLMClient | None = None,
             model: str | None = None) -> ExtractionRun:
     client = client or VLMClient()
-    prompt = build_prompt(ocr)
     t = time.perf_counter()
-    budget = getattr(client, "ask_budget_s", 90.0)
+    budget = getattr(client, "ask_budget_s", 120.0)
     deadline = time.monotonic() + budget
-    reply = client.ask([img], prompt, system=SYSTEM, model=model, max_tokens=12000, max_side=2048,
-                       deadline=deadline)
-    try:
-        data = parse_json(reply.text)
-    except ValueError:
-        if time.monotonic() + 1.0 >= deadline:
-            raise
-        # one repair attempt sharing the same wall-clock budget: ask the model to re-emit valid JSON only
-        reply = client.ask([img], prompt + "\n\nYour previous reply was not valid JSON. "
-                           "Return ONLY the JSON object.", system=SYSTEM, model=model, max_tokens=12000,
-                           deadline=deadline)
-        data = parse_json(reply.text)
+    reply = client.ask(
+        [img],
+        lambda profile: build_prompt(ocr, profile=profile),
+        system=SYSTEM,
+        model=model,
+        max_tokens=12000,
+        max_side=2048,
+        deadline=deadline,
+        validator=_validate_extraction_reply,
+    )
+    data = parse_json(reply.text)
     if not isinstance(data, dict):
         raise ValueError("Model did not return a JSON object")
-    return ExtractionRun(coerce(data), reply.model, round(time.perf_counter() - t, 2),
-                         reply.text, reply.tokens_in, reply.tokens_out)
+    return ExtractionRun(
+        coerce(data),
+        reply.model,
+        round(time.perf_counter() - t, 2),
+        reply.text,
+        reply.tokens_in,
+        reply.tokens_out,
+        validated=bool(getattr(reply, "validated", True)),
+        provider=getattr(reply, "provider", ""),
+    )

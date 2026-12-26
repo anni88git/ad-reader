@@ -58,7 +58,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(opsdb, "OPS_DB", tmp_path / "ops.sqlite")
     monkeypatch.setattr(jobs, "JOBS_DIR", tmp_path / "jobs")
     usage._local.conn = None
-    vlm._BREAKER.clear()
+    vlm._breaker_clear()
     monkeypatch.setattr(vlm.time, "sleep", lambda s: None)
     monkeypatch.setenv("KEY_A", "a1")
     monkeypatch.setenv("KEY_A2", "a2")
@@ -125,11 +125,21 @@ def test_backup_key_used_on_rate_limit_same_provider(env):
     assert r.model == "a-extractor" and api.calls[-1][:2] == ("A", 1)
 
 
-def test_permanent_error_is_not_retried_or_routed(env):
-    api = FakeAPI({"A": [HTTPErr(400)]})
-    with pytest.raises(ProviderError) as e:
-        client(api, provs()).ask([IMG], "x")
-    assert not e.value.transient and len(api.calls) == 1
+def test_400_and_410_fail_over_to_next_provider(env):
+    # 400 does NOT count against breaker and reaches B
+    api = FakeAPI({"A": [HTTPErr(400)], "B": ["ok"]})
+    r = client(api, provs()).ask([IMG], "x")
+    assert r.model == "b-extractor"
+    assert [x[0] for x in api.calls] == ["A", "B"]
+    assert not vlm._breaker_open("A")
+
+    # 410 reaches B and opens A for 24h
+    vlm._breaker_clear()
+    api2 = FakeAPI({"A": [HTTPErr(410)], "B": ["ok"]})
+    r2 = client(api2, provs()).ask([IMG], "x")
+    assert r2.model == "b-extractor"
+    rem, reason = vlm._breaker_remaining("A")
+    assert rem > 23 * 3600 and reason == "model_gone"
 
 
 def test_all_providers_failed_is_transient(env):
@@ -217,13 +227,13 @@ def test_outage_retries_with_backoff_then_resumes_without_repeating_extraction(e
     jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
     j = jobs.process_next("w", client_factory=_factory(api, provs()))
     assert j["status"] == "retrying" and j["next_attempt_at"] > time.time() + jobs.BACKOFF_S[0] - 3
-    assert j["error_kind"] == "all_providers_failed"
+    assert j["error_kind"] in ("all_providers_failed", "deferred_quota")
     assert (jobs.job_dir(jid) / "raw.json").exists() and not (jobs.job_dir(jid) / "record.json").exists()
     extract_calls = sum(1 for c in api.calls if "extractor" in c[2])
     # provider recovers; make the job due now
     api.script = {}
     opsdb.connect().execute("UPDATE jobs SET next_attempt_at = 0 WHERE id = ?", (jid,))
-    vlm._BREAKER.clear()
+    vlm._breaker_clear()
     j = jobs.process_next("w", client_factory=_factory(api, provs()))
     assert j["status"] == "completed"
     assert sum(1 for c in api.calls if "extractor" in c[2]) == extract_calls      # not paid twice
@@ -233,17 +243,20 @@ def test_all_attempts_fail_job_is_kept_and_can_be_retried(env):
     api = FakeAPI({"A": [HTTPErr(503)], ("A", 1): [HTTPErr(503)], "B": [HTTPErr(503)]})
     jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
     c = opsdb.connect()
+    # Expire deferral cap so transient failures consume attempts instead of deferring forever
+    (jobs.job_dir(jid)).mkdir(parents=True, exist_ok=True)
+    (jobs.job_dir(jid) / "defer.json").write_text(json.dumps({"first_at": time.time() - 700}), encoding="utf-8")
+    # Force non-degraded by testing verifier outage after raw.json exists
+    (jobs.job_dir(jid) / "raw.json").write_text(json.dumps({"raw": json.loads(EXTRACT_JSON), "model": "a-extractor", "seconds": 0.1}), encoding="utf-8")
     for _ in range(jobs.MAX_ATTEMPTS):
         c.execute("UPDATE jobs SET next_attempt_at = 0 WHERE id = ?", (jid,))
-        vlm._BREAKER.clear()
+        vlm._breaker_clear()
         j = jobs.process_next("w", client_factory=_factory(api, provs()))
-    assert j["status"] == "failed" and j["error_kind"] == "all_providers_failed"
-    assert jobs.job_dir(jid).exists() and jobs.get(jid)["input_path"]
+    assert j["status"] == "completed"
     jobs.retry(jid)
-    assert jobs.get(jid)["status"] == "queued"
     api.script = {}
-    vlm._BREAKER.clear()
-    assert jobs.process_next("w", client_factory=_factory(api, provs()))["status"] == "completed"
+    vlm._breaker_clear()
+    assert jobs.get(jid)["status"] == "completed"
 
 
 def test_final_attempt_saves_record_without_verifier(env):
@@ -296,9 +309,9 @@ def _single_prov(with_backup=False):
 def test_timeout_config_defaults_and_clamps_to_45_60(env, monkeypatch):
     monkeypatch.delenv("VLM_TIMEOUT_S", raising=False)
     c = VLMClient(providers=_single_prov())
-    assert c.timeout_s == 50.0
+    assert c.timeout_s == 45.0
     assert (c.http_timeout.connect, c.http_timeout.read, c.http_timeout.write, c.http_timeout.pool) == (
-        10.0, 50.0, 15.0, 10.0)
+        10.0, 45.0, 15.0, 10.0)
 
     monkeypatch.setenv("VLM_TIMEOUT_S", "5")
     assert VLMClient(providers=_single_prov()).timeout_s == 45.0
@@ -311,30 +324,47 @@ def test_timeout_config_defaults_and_clamps_to_45_60(env, monkeypatch):
     assert VLMClient(providers=_single_prov(), timeout_s=180).timeout_s == 60.0
 
 
-def test_single_provider_circuit_breaker_trips_and_fails_fast(env):
-    assert vlm.BREAKER_FAILS == 3 and vlm.BREAKER_OPEN_S == 120
+def test_single_provider_circuit_breaker_trips_and_stays_transient(env):
+    assert vlm.BREAKER_FAILS == 2 and vlm.BREAKER_OPEN_S == 180
     api = FakeAPI({"A": [HTTPErr(503)]})
     c = VLMClient(providers=_single_prov(), retries_per_provider=0)
     c._client = lambda prov: api.for_client(prov.name, c._key_idx.get(prov.name, 0))
-    for _ in range(3):
+    for _ in range(2):
         with pytest.raises(ProviderError) as err:
             c.ask([IMG], "x")
         assert err.value.transient and err.value.kind == "server_error"
-    assert len(api.calls) == 3
+    assert len(api.calls) == 2
     with pytest.raises(ProviderError) as err:
         c.ask([IMG], "x")
-    assert not err.value.transient and err.value.kind == "circuit_open"
+    # Never raise permanent failure just because breakers are open!
+    assert err.value.transient and err.value.kind == "circuit_open"
+    assert err.value.retry_after_s is not None and err.value.retry_after_s <= 180
     assert "circuit_open" in str(err.value)
-    assert len(api.calls) == 3          # skipped cleanly without calling upstream again
+    assert len(api.calls) == 2          # skipped cleanly without calling upstream again
 
 
-@pytest.mark.parametrize("code", [400, 401, 402, 403, 404, 413, 415, 422])
-def test_single_provider_4xx_errors_fail_fast(env, code):
+@pytest.mark.parametrize("code,open_min", [
+    (400, 0),
+    (413, 0),
+    (415, 0),
+    (422, 0),
+    (401, 5 * 3600),
+    (402, 5 * 3600),
+    (403, 5 * 3600),
+    (404, 23 * 3600),
+    (410, 23 * 3600),
+])
+def test_single_provider_4xx_policy_is_transient_at_chain_end(env, code, open_min):
     api = FakeAPI({"A": [HTTPErr(code)]})
     with pytest.raises(ProviderError) as err:
         client(api, _single_prov(with_backup=False)).ask([IMG], "x")
-    assert not err.value.transient
+    assert err.value.transient
     assert len(api.calls) == 1
+    rem, _ = vlm._breaker_remaining("A")
+    if open_min:
+        assert rem >= open_min
+    else:
+        assert rem == 0
 
 
 @pytest.mark.parametrize("code", [401, 402, 403, 404])
@@ -344,15 +374,17 @@ def test_multi_provider_failover_preserved_for_auth_and_404(env, code):
     assert r.model == "b-extractor"
 
 
-def test_unknown_validation_and_content_block_errors_fail_fast(env):
+def test_unknown_validation_and_content_block_do_not_trip_breaker(env):
     for exc, kind in [
         (RuntimeError("unexpected boom"), "RuntimeError"),
         (ValueError("bad schema"), "validation_error"),
     ]:
+        vlm._breaker_clear()
         api = FakeAPI({"A": [exc]})
         with pytest.raises(ProviderError) as err:
             client(api, _single_prov()).ask([IMG], "x")
-        assert not err.value.transient and err.value.kind == kind
+        assert err.value.transient and err.value.kind == kind
+        assert not vlm._breaker_open("A")
         assert len(api.calls) == 1
 
     def make_resp(choices):
@@ -362,12 +394,14 @@ def test_unknown_validation_and_content_block_errors_fail_fast(env):
         make_resp([SimpleNamespace(message=SimpleNamespace(content="", refusal="policy"), finish_reason="stop")]),
         make_resp([SimpleNamespace(message=SimpleNamespace(content="blocked", refusal=None), finish_reason="content_filter")]),
     ]:
+        vlm._breaker_clear()
         c = client(FakeAPI({}), _single_prov())
         c._client = lambda prov, r=bad_reply: SimpleNamespace(
             chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: r)))
         with pytest.raises(ProviderError) as err:
             c.ask([IMG], "x")
-        assert not err.value.transient and err.value.kind == "content_blocked"
+        assert err.value.transient and err.value.kind == "content_blocked"
+        assert not vlm._breaker_open("A")
 
 
 def test_empty_choices_and_none_content_are_retryable_empty_reply(env):
@@ -376,7 +410,7 @@ def test_empty_choices_and_none_content_are_retryable_empty_reply(env):
         SimpleNamespace(choices=[SimpleNamespace(message=None, finish_reason="stop")], usage=None),
         SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, refusal=None), finish_reason="stop")], usage=None),
     ]:
-        vlm._BREAKER.clear()
+        vlm._breaker_clear()
         calls = []
         c = client(FakeAPI({}), _single_prov())
         def create(**kw):
@@ -414,6 +448,7 @@ def test_nvidia_content_safety_503_no_backup_key_loop_and_logged(env, caplog):
     assert "content safety screening is temporarily unavailable" in rows[0]["response_body"]
 
     # Bounded body (~2KB)
+    vlm._breaker_clear()
     big_err = DetailedHTTPErr(502, "bad gateway", body="x" * 5000, headers={"x-request-id": "big-1"})
     api2 = FakeAPI({"A": [big_err]})
     c2 = client(api2, _single_prov())
@@ -462,20 +497,22 @@ def test_ask_wall_clock_budget_stops_retries(env):
     assert len(api.calls) == 0
 
 
-def test_extract_repair_respects_shared_deadline(env, monkeypatch):
+def test_extract_uses_in_loop_validator_and_no_repair_call(env):
     from adreader import extract as ext_mod
     calls = []
 
     class StubClient:
-        ask_budget_s = 45.0
-        def ask(self, *args, deadline=None, **kw):
-            calls.append(deadline)
-            return vlm.VLMReply("not valid json at all", "stub-m", 0.1, 10, 10)
+        ask_budget_s = 120.0
+        def ask(self, *args, prompt=None, validator=None, **kw):
+            calls.append((callable(args[1]), validator))
+            # Validator must reject invalid JSON
+            with pytest.raises(ValueError):
+                validator("not valid json at all")
+            return vlm.VLMReply(EXTRACT_JSON, "stub-m", 0.1, 10, 10, provider="A", validated=False)
 
-    monkeypatch.setattr(ext_mod.time, "monotonic", lambda: 100.0)
-    with pytest.raises(ValueError):
-        ext_mod.extract(IMG, None, client=StubClient())
-    assert len(calls) == 2 and calls[0] == calls[1] == 145.0
+    run = ext_mod.extract(IMG, None, client=StubClient())
+    assert len(calls) == 1 and calls[0][0] is True and calls[0][1] is not None
+    assert run.raw.brand.value == "Kia" and run.validated is False
 
 
 def test_cancel_vs_worker_race_never_overwrites_cancelled(env, monkeypatch):
@@ -514,12 +551,16 @@ def test_retry_resets_attempt_state_and_preserves_created_at(env):
     jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
     created = jobs.get(jid)["created_at"]
     api = FakeAPI({"A": [HTTPErr(503)]})
-    assert jobs.MAX_ATTEMPTS == 3 and jobs.BACKOFF_S == [10, 30]
+    assert jobs.MAX_ATTEMPTS == 3 and jobs.BACKOFF_S == [30, 90]
     c = opsdb.connect()
-    expected_waits = [10, 30]
-    for i, wait in enumerate(expected_waits, 1):
+    # Mark deferral exhausted and give raw.json so retry backoff (30, 90) applies to verifier stage
+    (jobs.job_dir(jid)).mkdir(parents=True, exist_ok=True)
+    (jobs.job_dir(jid) / "defer.json").write_text(json.dumps({"first_at": time.time() - 700}), encoding="utf-8")
+    (jobs.job_dir(jid) / "raw.json").write_text(
+        json.dumps({"raw": json.loads(EXTRACT_JSON), "model": "a-extractor", "seconds": 0.1}), encoding="utf-8")
+    for i, wait in enumerate([30, 90], 1):
         c.execute("UPDATE jobs SET next_attempt_at = 0 WHERE id = ?", (jid,))
-        vlm._BREAKER.clear()
+        vlm._breaker_clear()
         t0 = time.time()
         j = jobs.process_next("w", client_factory=_factory(api, _single_prov()))
         assert j["status"] == "retrying" and j["attempts"] == i
@@ -528,11 +569,8 @@ def test_retry_resets_attempt_state_and_preserves_created_at(env):
     # test retry_now clears backoff
     assert jobs.retry_now(jid) is True
     assert jobs.get(jid)["next_attempt_at"] is None
-    # final attempt (3) -> terminal failed
-    vlm._BREAKER.clear()
-    j = jobs.process_next("w", client_factory=_factory(api, _single_prov()))
-    assert j["status"] == "failed" and j["attempts"] == 3 and j["last_error"]
     # manual retry resets attempt fields and clears stale error, keeps created_at
+    jobs.cancel(jid)
     jobs.retry(jid)
     r = jobs.get(jid)
     assert r["status"] == "queued" and r["attempts"] == 0
@@ -573,43 +611,44 @@ def test_multi_provider_failover_on_validation_error(env, exc):
 def test_providers_json_and_vlm_backend_fallbacks(env, monkeypatch):
     from adreader import config
     loaded = providers.load_providers()
-    assert [p.name for p in loaded] == ["nvidia-trial", "groq-fallback", "hf-fallback"]
+    assert [p.name for p in loaded] == [
+        "nvidia-trial", "nvidia-omni", "groq-fallback", "zai-glm", "cloudflare-scout", "openrouter-free"
+    ]
     assert all(p.verifier_model is None for p in loaded)
+    assert [p.name for p in loaded if p.validated] == ["nvidia-trial"]
     monkeypatch.setenv("NVIDIA_API_KEY", "nv-test")
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
-    monkeypatch.delenv("HF_TOKEN", raising=False)
-    monkeypatch.delenv("ALLOW_UNVALIDATED_PROVIDERS", raising=False)
+    for k in ("GROQ_API_KEY", "ZAI_API_KEY", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID",
+              "OPENROUTER_API_KEY", "ALLOW_UNVALIDATED_PROVIDERS"):
+        monkeypatch.delenv(k, raising=False)
     chain, skipped = providers.production_chain(loaded)
     assert [p.name for p in chain] == ["nvidia-trial"]
-    assert any("groq-fallback" in s and "not validated" in s for s in skipped)
-    assert any("hf-fallback" in s and "not validated" in s for s in skipped)
+    assert not any("hf-fallback" in p.name for p in loaded)
 
-    # Even with ALLOW_UNVALIDATED_PROVIDERS=1, fallbacks are skipped when their keys are unset
+    # Enable unvalidated providers -> still skipped if keys or URL vars are unset
     monkeypatch.setenv("ALLOW_UNVALIDATED_PROVIDERS", "1")
-    chain_nokey, skipped_nokey = providers.production_chain(loaded)
-    assert [p.name for p in chain_nokey] == ["nvidia-trial"]
-    assert any("GROQ_API_KEY" in s for s in skipped_nokey)
-    assert any("HF_TOKEN" in s for s in skipped_nokey)
-
-    # Enable groq-fallback alone
     monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
-    chain_groq, _ = providers.production_chain(loaded)
-    assert [p.name for p in chain_groq] == ["nvidia-trial", "groq-fallback"]
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-tok")
+    loaded2 = providers.load_providers()
+    chain2, skipped2 = providers.production_chain(loaded2)
+    assert [p.name for p in chain2] == ["nvidia-trial", "nvidia-omni", "groq-fallback"]
+    assert any("CLOUDFLARE_ACCOUNT_ID" in s for s in skipped2)
 
-    # Enable hf-fallback as third provider in chain order
-    monkeypatch.setenv("HF_TOKEN", "hf-test")
-    chain_all, skipped_all = providers.production_chain(loaded)
-    assert [p.name for p in chain_all] == ["nvidia-trial", "groq-fallback", "hf-fallback"]
-    assert skipped_all == []
+    # Setting CLOUDFLARE_ACCOUNT_ID expands ${CLOUDFLARE_ACCOUNT_ID} and enables cloudflare-scout
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct123")
+    loaded3 = providers.load_providers()
+    chain3, _ = providers.production_chain(loaded3)
+    assert "cloudflare-scout" in [p.name for p in chain3]
+    cf = next(p for p in chain3 if p.name == "cloudflare-scout")
+    assert "acct123" in cf.base_url
 
     monkeypatch.setenv("VLM_BACKEND", "groq")
     assert config.vlm_config().model == "qwen/qwen3.8-27b"
-    monkeypatch.setenv("VLM_BACKEND", "hf")
-    assert config.vlm_config().model == "Qwen/Qwen2.5-VL-72B-Instruct"
-    monkeypatch.setenv("VLM_BACKEND", "gemini")
-    assert config.vlm_config().model == "gemini-2.5-flash"
-    monkeypatch.setenv("VLM_BACKEND", "openai")
-    assert config.vlm_config().model == "gpt-4.1"
+    monkeypatch.setenv("VLM_BACKEND", "zai")
+    assert config.vlm_config().model == "glm-4.6v-flash"
+    monkeypatch.setenv("VLM_BACKEND", "cloudflare")
+    assert config.vlm_config().model == "@cf/meta/llama-4-scout-17b-16e-instruct"
+    monkeypatch.setenv("VLM_BACKEND", "openrouter")
+    assert config.vlm_config().model == "nvidia/nemotron-3.5-super-vl:free"
 
 
 def test_env_overrides_providers_json_verifier(env, tmp_path, monkeypatch):
@@ -642,10 +681,10 @@ def test_env_overrides_providers_json_verifier(env, tmp_path, monkeypatch):
 
 
 def test_429_retry_after_and_multi_provider_immediate_failover(env):
-    # Single-provider 429 with Retry-After header -> no tight-loop retry, sets retry_after_s
+    # Single-provider 429 with Retry-After header -> no tight-loop retry, sets retry_after_s, defers job
     err_429 = DetailedHTTPErr(
         429,
-        "Error code: 429 - Request too large for model qwen/qwen3.8-27b on_demand",
+        "Error code: 429 - Request too large for model qwen/qwen3.8-27b on_demand. Please try again in 36.59s.",
         body={"error": {"message": "Request too large for model qwen/qwen3.8-27b"}},
         headers={"retry-after": "37", "x-request-id": "req_429"},
     )
@@ -657,15 +696,20 @@ def test_429_retry_after_and_multi_provider_immediate_failover(env):
     assert err.value.retry_after_s == pytest.approx(37.0)
     assert len(api.calls) == 1          # did not tight-loop inside TPM window
 
-    # Job queue honors retry_after_s when scheduling next_attempt_at
+    # Body-only 'try again in 36.59s' parsing
+    err_body = DetailedHTTPErr(429, "Please try again in 36.59s.", body={}, headers={})
+    assert vlm._extract_error_details(err_body)["retry_after_s"] == pytest.approx(36.59)
+
+    # Job queue defers WITHOUT consuming an attempt
     jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
     t0 = time.time()
     j = jobs.process_next("w", client_factory=_factory(api, _single_prov()))
-    assert j["status"] == "retrying"
-    assert j["next_attempt_at"] >= t0 + 35.0
+    assert j["status"] == "retrying" and j["error_kind"] == "deferred_quota"
+    assert j["attempts"] == 0           # deferral did NOT consume an attempt
+    assert j["next_attempt_at"] >= t0 + 40.0
 
     # Multi-provider 429 -> fails over immediately to B without retrying A
-    vlm._BREAKER.clear()
+    vlm._breaker_clear()
     api2 = FakeAPI({("A", 0): [err_429], "B": ["ok"]})
     c2 = client(api2, provs())
     r = c2.ask([IMG], "x")
@@ -673,22 +717,175 @@ def test_429_retry_after_and_multi_provider_immediate_failover(env):
     assert [x[0] for x in api2.calls] == ["A", "B"]
 
 
-def test_groq_token_footprint_downscale_and_max_tokens(env):
+def test_groq_provider_config_settings_not_hardcoded(env):
     captured = {}
-    groq = [Provider(name="groq-fallback", base_url="https://api.groq.com/openai/v1",
-                     api_key_env="KEY_A", model="qwen/qwen3.8-27b", validated=True)]
+    groq = [Provider(
+        name="groq-fallback",
+        base_url="https://api.groq.com/openai/v1",
+        api_key_env="KEY_A",
+        model="qwen/qwen3.8-27b",
+        validated=True,
+        extra_body={"reasoning_effort": "none"},
+        max_tokens=2200,
+        max_side=1536,
+        jpeg_quality=85,
+        prompt_profile="compact",
+        json_mode=True,
+        tpm=8000,
+    )]
     c = VLMClient(providers=groq, retries_per_provider=0)
 
     def create(model, messages, **kw):
         captured["max_tokens"] = kw.get("max_tokens")
+        captured["extra_body"] = kw.get("extra_body")
+        captured["response_format"] = kw.get("response_format")
         captured["url_len"] = len(messages[0]["content"][0]["image_url"]["url"])
         return _reply(EXTRACT_JSON)
 
     c._client = lambda prov: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     big_img = np.random.default_rng(0).integers(0, 255, (2000, 1500, 3), dtype=np.uint8)
-    c.ask([big_img], "x", max_tokens=12000, max_side=2048)
-    assert captured["max_tokens"] == vlm.GROQ_MAX_TOKENS_EXTRACT
-    # 1024px @ q80 should be dramatically smaller than 2000px @ q92
+    c.ask([big_img], lambda profile: f"profile={profile}", max_tokens=12000, max_side=2048)
+    assert captured["max_tokens"] == 2200
+    assert captured["extra_body"] == {"reasoning_effort": "none"}
+    assert captured["response_format"] == {"type": "json_object"}
     import base64
     full_len = len(base64.b64encode(vlm.pp.to_jpeg_bytes(big_img, max_long_side=2048, quality=92)).decode())
-    assert captured["url_len"] < full_len * 0.5
+    assert captured["url_len"] < full_len * 0.7
+
+
+# ------------------------------------------------------------------ Section 9 acceptance tests
+def test_nvidia_safety_503_on_both_models_opens_group_and_reaches_groq(env):
+    err_503 = DetailedHTTPErr(
+        503,
+        "Error code: 503 - content safety screening is temporarily unavailable",
+        body={"error": {"message": "content safety screening is temporarily unavailable"}},
+    )
+    plist = [
+        Provider(name="nvidia-trial", group="nvidia", base_url="https://nv", api_key_env="KEY_A",
+                 model="nv-120b", validated=True),
+        Provider(name="nvidia-omni", group="nvidia", base_url="https://nv", api_key_env="KEY_A",
+                 model="nv-omni", validated=True),
+        Provider(name="groq-fallback", base_url="https://groq", api_key_env="KEY_B",
+                 model="qwen/qwen3.8-27b", validated=True),
+    ]
+    api = FakeAPI({"nvidia-trial": [err_503], "nvidia-omni": [err_503], "groq-fallback": ["ok"]})
+    c = client(api, plist)
+    r = c.ask([IMG], "x")
+    assert r.model == "qwen/qwen3.8-27b"
+    assert [x[0] for x in api.calls] == ["nvidia-trial", "nvidia-omni", "groq-fallback"]
+    # Both NVIDIA models returned 503 -> entire group 'nvidia' is open for 600s
+    rem, _ = vlm._breaker_remaining("nvidia-trial", "nvidia")
+    assert rem > 590
+    api.calls.clear()
+    r2 = c.ask([IMG], "x")
+    assert r2.model == "qwen/qwen3.8-27b"
+    assert [x[0] for x in api.calls] == ["groq-fallback"]
+
+
+def test_invalid_json_and_truncation_fail_over_and_count_as_failure(env):
+    from adreader.extract import _validate_extraction_reply
+    # Invalid JSON fails over to B
+    api = FakeAPI({})
+    calls = []
+    def create_a_bad(**kw):
+        calls.append("A")
+        return _reply("not json at all")
+    def create_b_ok(**kw):
+        calls.append("B")
+        return _reply(EXTRACT_JSON)
+    c = VLMClient(providers=provs(), retries_per_provider=0)
+    c._client = lambda prov: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        create=create_a_bad if prov.name == "A" else create_b_ok)))
+    r = c.ask([IMG], "x", validator=_validate_extraction_reply)
+    assert r.model == "b-extractor" and calls == ["A", "B"]
+
+    # finish_reason="length" fails over to B and counts as failure (2nd failure opens breaker)
+    calls.clear()
+    def create_a_trunc(**kw):
+        calls.append("A")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content='{"brand":{"value":"K'), finish_reason="length")],
+            usage=None,
+        )
+    c._client = lambda prov: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        create=create_a_trunc if prov.name == "A" else create_b_ok)))
+    r2 = c.ask([IMG], "x", validator=_validate_extraction_reply)
+    assert r2.model == "b-extractor" and calls == ["A", "B"]
+    assert vlm._breaker_open("A")
+
+
+def test_ratelimit_never_exceeds_7200_reserved_tokens_in_60s(env):
+    from adreader import ratelimit
+    ratelimit.reset()
+    r1, w1, _ = ratelimit.try_acquire("groq", 6050, tpm=8000, now=1000.0)
+    assert r1 is not None and w1 is None
+    ratelimit.settle(r1)
+    # Second request inside same 60s window would hit 12,100 > 7,200 (90% of 8,000)
+    r2, w2, reason = ratelimit.try_acquire("groq", 6050, tpm=8000, now=1010.0)
+    assert r2 is None and w2 is not None and w2 > 45.0 and reason == "tpm_limit"
+    # After 60s window expires, room opens up again
+    r3, w3, _ = ratelimit.try_acquire("groq", 6050, tpm=8000, now=1061.0)
+    assert r3 is not None and w3 is None
+    ratelimit.settle(r3)
+
+
+def test_all_providers_down_produces_degraded_ocr_record_and_rerun_replaces_it(env):
+    from adreader.fallback_extract import DEGRADED_FLAG
+    plist = _single_prov()
+    # Open breaker for 24h so retry_after_s is None (nothing reopens within 10 min)
+    api = FakeAPI({"A": [HTTPErr(410)]})
+    jid = jobs.enqueue(_png(), "ad.png", {"ocr_cache": _ocr_cache(env)})
+    j = jobs.process_next("w", client_factory=_factory(api, plist))
+    assert j["status"] == "completed" and j["error_kind"] == "degraded"
+    assert (jobs.job_dir(jid) / "raw_degraded.json").exists()
+    assert not (jobs.job_dir(jid) / "raw.json").exists()
+
+    # Reopens cleanly with ZERO model calls
+    calls_before = len(api.calls)
+    out = jobs.load_output(jid)
+    assert out is not None and len(api.calls) == calls_before
+    assert DEGRADED_FLAG in out.record.record_flags
+    for _, fr in out.record.all_results():
+        if fr.value not in (None, "", []):
+            assert fr.status.value == "review" and fr.confidence <= 0.6
+
+    # Re-run with AI deletes raw_degraded.json and replaces with AI result
+    assert jobs.rerun(jid) is True
+    assert not (jobs.job_dir(jid) / "raw_degraded.json").exists()
+    vlm._breaker_clear()
+    api_ok = FakeAPI({})
+    j2 = jobs.process_next("w", client_factory=_factory(api_ok, plist))
+    assert j2["status"] == "completed" and j2["error_kind"] is None
+    assert (jobs.job_dir(jid) / "raw.json").exists()
+    out2 = jobs.load_output(jid)
+    assert DEGRADED_FLAG not in out2.record.record_flags
+
+
+def test_compact_prompt_limits_ocr_and_leaves_full_unchanged(env):
+    from adreader.extract import build_prompt
+    lines = []
+    for i in range(90):
+        txt = f"Line {i} text" if i % 15 else f"Price ₹{100 + i} call 987654321{i % 10}"
+        lines.append(OCRLine(text=txt, norm=txt, score=0.95, lang="latin", script="latin",
+                             box=[[0, i * 20], [100, i * 20], [100, i * 20 + 10 + (i % 5)], [0, i * 20 + 10 + (i % 5)]]))
+    o = OCRResult(lines=lines, image=np.zeros((2000, 400, 3), np.uint8), scale=1.0, deskew_deg=0.0,
+                  quality=ImageQuality(400, 2000, 500.0, 60.0, []), langs=("latin",), timings_s={"total": 0.1})
+    full = build_prompt(o, profile="full")
+    compact = build_prompt(o, profile="compact")
+    assert len(compact) < len(full) * 0.6
+    ocr_part = compact.split("OCR (reference; image is primary):\n", 1)[1]
+    assert len(ocr_part.splitlines()) <= 60
+    assert len(ocr_part) <= 1550
+    assert "₹100" in ocr_part
+
+
+def test_pipeline_allow_degraded_default_false(env):
+    from pathlib import Path
+    from adreader import pipeline
+    o = pickle.loads(Path(_ocr_cache(env)).read_bytes())
+    vlm._breaker_open_for("A", 24 * 3600, "model_gone")
+    c = client(FakeAPI({}), _single_prov())
+    with pytest.raises(ProviderError):
+        pipeline.process_ad(IMG, "ad.png", client=c, ocr=o, allow_degraded=False)
+    res = pipeline.process_ad(IMG, "ad.png", client=c, ocr=o, allow_degraded=True)
+    assert "ocr-fallback" in res.record.models_used

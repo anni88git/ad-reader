@@ -17,12 +17,29 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import ROOT, verification_disabled, vlm_config
 
 CONFIG = ROOT / "config" / "providers.json"
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_url(raw: str) -> tuple[str, list[str]]:
+    """Expand `${VAR}` placeholders in a base_url and return `(expanded, missing_var_names)`."""
+    missing: list[str] = []
+
+    def _sub(match: re.Match[str]) -> str:
+        name = match.group(1)
+        val = os.getenv(name, "").strip()
+        if not val:
+            missing.append(name)
+            return match.group(0)
+        return val
+
+    return _ENV_VAR_RE.sub(_sub, raw or ""), missing
 
 
 @dataclass
@@ -39,7 +56,28 @@ class Provider:
     price_in_per_m: float = 0.0          # USD per million input tokens
     price_out_per_m: float = 0.0
     notes: str = ""
+    group: str | None = None
+    extra_body: dict = field(default_factory=dict)
+    max_tokens: int = 12000
+    max_side: int = 2048
+    jpeg_quality: int = 92
+    prompt_profile: str = "full"
+    json_mode: bool = False
+    tpm: int | None = None
+    rpm: int | None = None
+    rpd: int | None = None
     extra: dict = field(default_factory=dict)
+    _raw_base_url: str = field(default="", repr=False)
+
+    def __post_init__(self):
+        self._raw_base_url = self.base_url
+        if "${" in (self.base_url or ""):
+            expanded, _ = _expand_url(self.base_url)
+            self.base_url = expanded
+
+    @property
+    def resolved_base_url(self) -> tuple[str, list[str]]:
+        return _expand_url(self._raw_base_url or self.base_url)
 
     @property
     def api_key(self) -> str:
@@ -59,6 +97,9 @@ class Provider:
         out = []
         if not self.api_key:
             out.append(f"no API key in ${self.api_key_env}")
+        _, missing_url_vars = self.resolved_base_url
+        for var in missing_url_vars:
+            out.append(f"unset URL variable ${var}")
         if not self.model:
             out.append("no model")
         if self.verifier_model and self.verifier_model == self.model:
@@ -71,6 +112,9 @@ def _default_from_env() -> list[Provider]:
     env = {
         "nvidia": ("NVIDIA_API_KEY", "NVIDIA_API_KEY_BACKUP"),
         "groq": ("GROQ_API_KEY", None),
+        "zai": ("ZAI_API_KEY", None),
+        "cloudflare": ("CLOUDFLARE_API_TOKEN", None),
+        "openrouter": ("OPENROUTER_API_KEY", None),
         "hf": ("HF_TOKEN", None),
         "gemini": ("GEMINI_API_KEY", None),
         "openai": ("OPENAI_API_KEY", None),
@@ -78,12 +122,17 @@ def _default_from_env() -> list[Provider]:
         "local": ("LOCAL_API_KEY", None),
     }.get(cfg.backend, ("NVIDIA_API_KEY", None))
     nvidia = cfg.backend == "nvidia"
+    extra_body = {"chat_template_kwargs": {"enable_thinking": False}} if (
+        nvidia and "nemotron" in (cfg.model or "").lower()
+    ) else {}
     return [Provider(
         name=f"{cfg.backend}{'-trial' if nvidia else ''}", base_url=cfg.base_url, api_key_env=env[0],
         backup_key_env=env[1], model=cfg.model, verifier_model=cfg.verifier_model,
         validated=nvidia and "nemotron-3.5-super-vl" in (cfg.model or ""),
-        validated_on="set50 + holdout20 (nemotron 120B extractor + nano verifier)" if nvidia else "",
+        validated_on="set50 + holdout20 (nemotron 120B extractor)" if nvidia else "",
         production_terms_ok=False,
+        group="nvidia" if nvidia else None,
+        extra_body=extra_body,
         notes="NVIDIA API Catalog trial: free, rate-limited, terms allow testing/evaluation only" if nvidia else "")]
 
 
@@ -108,7 +157,7 @@ def load_providers(path: Path | None = None) -> list[Provider]:
     if not p.exists():
         return _apply_env_overrides(_default_from_env())
     items = json.loads(p.read_text(encoding="utf-8"))
-    known = set(Provider.__dataclass_fields__)
+    known = set(Provider.__dataclass_fields__) - {"_raw_base_url"}
     provs = [Provider(**{k: v for k, v in it.items() if k in known},
                       extra={k: v for k, v in it.items() if k not in known}) for it in items]
     return _apply_env_overrides(provs)

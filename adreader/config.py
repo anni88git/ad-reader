@@ -75,6 +75,34 @@ def vlm_config() -> VLMConfig:
             model=os.getenv("HF_MODEL", "Qwen/Qwen2.5-VL-72B-Instruct"),
             verifier_model=None if verification_disabled() else (os.getenv("HF_VERIFIER_MODEL") or None),
         )
+    if backend == "zai":
+        return VLMConfig(
+            backend=backend,
+            base_url=os.getenv("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4"),
+            api_key=os.getenv("ZAI_API_KEY", ""),
+            model=os.getenv("ZAI_MODEL", "glm-4.6v-flash"),
+            verifier_model=None,
+        )
+    if backend == "cloudflare":
+        acct = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        default_url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/v1" if acct else (
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+        )
+        return VLMConfig(
+            backend=backend,
+            base_url=os.getenv("CLOUDFLARE_BASE_URL", default_url),
+            api_key=os.getenv("CLOUDFLARE_API_TOKEN", ""),
+            model=os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-4-scout-17b-16e-instruct"),
+            verifier_model=None,
+        )
+    if backend == "openrouter":
+        return VLMConfig(
+            backend=backend,
+            base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            api_key=os.getenv("OPENROUTER_API_KEY", ""),
+            model=os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free"),
+            verifier_model=None,
+        )
     if backend == "gemini":
         return VLMConfig(
             backend=backend,

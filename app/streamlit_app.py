@@ -234,7 +234,11 @@ def _job_card(j: dict) -> str:
         for i, (_, label) in enumerate(PIPELINE))
     sub = f"{STAGE_TEXT.get(stage, stage)} · attempt {j['attempts']}/{j['max_attempts']}"
     if status == "retrying" and j["next_attempt_at"]:
-        sub += f" · next try in {max(0, int(j['next_attempt_at'] - time.time()))} s"
+        wait_s = max(0, int(j["next_attempt_at"] - time.time()))
+        if j.get("error_kind") in ("rate_limit", "deferred_quota", "circuit_open", "all_providers_failed"):
+            sub += f" · waiting for quota, next try in {wait_s} s"
+        else:
+            sub += f" · next try in {wait_s} s"
     timer = ""
     if status in jobs.ACTIVE:
         total = _elapsed(j)
@@ -725,12 +729,21 @@ def form_panel(rec, edits: dict, rid: str):
             st.json(form)
 
 
-def review_screen(res: AdResult, rid: str):
+def review_screen(res: AdResult, rid: str, job_id: int | None = None):
+    from adreader.fallback_extract import DEGRADED_FLAG
     rec = res.record
     if rid not in st.session_state.edits:
         st.session_state.edits[rid] = review.initial_edits(rec)
     edits = st.session_state.edits[rid]
     s = rec.summary()
+    is_degraded = DEGRADED_FLAG in rec.record_flags or "ocr-fallback" in rec.models_used
+    if is_degraded:
+        st.warning("OCR-only result: AI models were unavailable. Every filled field is marked for review "
+                   "(confidence capped at 0.60).")
+        if job_id is not None and st.button("🔄 Re-run with AI", key=f"{rid}:rerun_ai", type="primary"):
+            jobs.rerun(job_id)
+            st.session_state.edits.pop(rid, None)
+            st.rerun()
     st.markdown(f"#### {rec.image}  ·  🟢 {s['confirmed']}  🟠 {s['review']}  🔴 {s['missing']}  ·  "
                 f"model: `{', '.join(rec.models_used)}`" + (f"  ·  time: {t}s" if (t := rec.timings_s.get('total')) is not None else ""))
     det = getattr(res.ocr, "script_detection", None)          # older OCR results have no detection field
@@ -1047,10 +1060,11 @@ def page_process():
                 try:
                     regs, single = find_ads(img, VLMClient())
                 except Exception as err:
-                    st.session_state.pop("proc_open", None)
-                    st.error(f"Finding ads failed ({type(err).__name__}): {str(err)[:200]}. The page is saved; "
-                             "click **Find ads** again to retry, or untick *Full newspaper page* (Advanced options) "
-                             "and crop it manually.")
+                    st.error(f"Finding ads failed ({type(err).__name__}): {str(err)[:200]}. "
+                             "You can use the whole image as one region, or retry later.")
+                    if st.button("Use whole image as one region", key=f"whole_img:{key}", type="primary"):
+                        st.session_state[f"regions:{key}"] = [AdRegion("whole image", (0, 0, w, h))]
+                        st.rerun()
                     return
             st.session_state[f"regions:{key}"] = regs
         regs = st.session_state[f"regions:{key}"]
@@ -1089,8 +1103,9 @@ def page_process():
         st.subheader("2 · Review and save")
         names = [r.record.image for r in results]
         pick = st.radio("Advertisement", names, horizontal=True, key=f"pick:{key}") if len(results) > 1 else names[0]
-        res = results[names.index(pick)]
-        review_screen(res, rid=f"{key}:{pick}")
+        pick_idx = names.index(pick)
+        res = results[pick_idx]
+        review_screen(res, rid=f"{key}:{pick}", job_id=jids[pick_idx] if pick_idx < len(jids) else None)
     scrolled = st.session_state.setdefault("results_scrolled", [])
     if key not in scrolled:                         # scroll once per ad - never again on later form edits
         scrolled.append(key)
@@ -1444,7 +1459,7 @@ def page_jobs():
         res = job_result(pick)
         if res is not None:
             st.markdown('<div class="jb-sep"></div>', unsafe_allow_html=True)
-            review_screen(res, rid=f"job{pick}")
+            review_screen(res, rid=f"job{pick}", job_id=pick)
         else:
             st.warning(f"Job #{pick} has no saved result to open.")
     _usage_section()

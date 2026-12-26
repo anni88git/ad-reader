@@ -17,12 +17,13 @@ from . import ocr as ocr_mod
 from . import preprocess as pp
 from .config import verification_disabled
 from .extract import extract
+from .fallback_extract import apply_degraded_review_caps, extract_from_ocr
 from .db_link import safe_link_records
 from .schema import AdRecord, RawExtraction
 from .segment import AdRegion, find_ads
 from .validate import validate
 from .verify import verify
-from .vlm import VLMClient
+from .vlm import ProviderError, VLMClient
 
 
 @dataclass
@@ -42,9 +43,10 @@ def ocr_corpus_key(ocr: ocr_mod.OCRResult) -> str:
 def process_ad(img: np.ndarray, name: str = "", langs=ocr_mod.DEFAULT_LANGS,
                client: VLMClient | None = None, verifier_model: str | None = None,
                ocr: ocr_mod.OCRResult | None = None, raw: RawExtraction | None = None,
-               region: AdRegion | None = None) -> AdResult:
+               region: AdRegion | None = None, allow_degraded: bool = False) -> AdResult:
     """One advertisement image -> verified, linked record. `ocr`/`raw` may be passed in to
-    reuse cached results (evaluation)."""
+    reuse cached results (evaluation). `allow_degraded=True` enables OCR-only fallback when
+    all AI providers fail (kept False by default so evaluations never mix in OCR results)."""
     client = client or VLMClient()
     t0 = time.perf_counter()
     timings: dict[str, float] = {}
@@ -54,16 +56,28 @@ def process_ad(img: np.ndarray, name: str = "", langs=ocr_mod.DEFAULT_LANGS,
     timings["ocr"] = round(time.perf_counter() - t0, 2)
 
     models = []
+    degraded = False
+    unvalidated_model = None
     if raw is None:
-        run = extract(img, ocr, client=client)
-        raw = run.raw
-        timings["extract"] = run.seconds
-        models.append(run.model)
+        try:
+            run = extract(img, ocr, client=client)
+            raw = run.raw
+            timings["extract"] = run.seconds
+            models.append(run.model)
+            if getattr(run, "validated", True) is False:
+                unvalidated_model = run.model
+        except ProviderError:
+            if not allow_degraded:
+                raise
+            raw = extract_from_ocr(ocr)
+            timings["extract"] = 0.0
+            models.append("ocr-fallback")
+            degraded = True
     else:
         models.append("cached")
 
     verifier_raw = None
-    verifier_model = None if verification_disabled() else (
+    verifier_model = None if (degraded or verification_disabled()) else (
         verifier_model if verifier_model is not None else client.cfg.verifier_model)
     if verifier_model:
         try:   # independent second opinion: image only - no OCR text, no primary answer
@@ -77,6 +91,12 @@ def process_ad(img: np.ndarray, name: str = "", langs=ocr_mod.DEFAULT_LANGS,
     t = time.perf_counter()
     rec = validate(raw, ocr, image=img, image_name=name, verifier=verifier_raw)
     safe_link_records(rec, ocr_corpus_key(ocr))   # DB failure -> unresolved, never invented IDs
+    if degraded:
+        apply_degraded_review_caps(rec)
+    elif unvalidated_model:
+        flag = f"unvalidated model used: {unvalidated_model} (not yet scored on held-out benchmark)"
+        if flag not in rec.record_flags:
+            rec.record_flags.insert(0, flag)
     timings["validate_link"] = round(time.perf_counter() - t, 2)
     timings["total"] = round(time.perf_counter() - t0, 2)
     rec.models_used = models

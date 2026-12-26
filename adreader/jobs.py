@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import pickle
+import random
 import shutil
 import threading
 import time
@@ -27,17 +28,18 @@ from . import opsdb, usage
 from . import preprocess as pp
 from .config import DATA_DIR, verification_disabled
 from .extract import extract
+from .fallback_extract import DEGRADED_FLAG, apply_degraded_review_caps, extract_from_ocr
 from .db_link import safe_link_records
 from .schema import RawExtraction
 from .segment import AdRegion
 from .validate import validate
 from .verify import verify
-from .vlm import ProviderError, VLMClient
+from .vlm import DEFERRAL_WINDOW_S, ProviderError, VLMClient
 
 logger = logging.getLogger(__name__)
 
 JOBS_DIR = DATA_DIR / "jobs"
-BACKOFF_S = [10, 30]                 # wait before automatic retry 1, 2 (then terminal failed on attempt 3)
+BACKOFF_S = [30, 90]                 # wait before automatic retry 1, 2 (then terminal failed on attempt 3)
 MAX_ATTEMPTS = 3
 STALE_S = 180                        # processing job without heartbeat for this long -> recovered
 MAX_LAST_ERROR_CHARS = 2500
@@ -109,6 +111,49 @@ def retry(jid: int, conn=None) -> None:
     c.execute("UPDATE jobs SET status='queued', attempts=0, next_attempt_at=NULL, error_kind=NULL, "
               "last_error=NULL, attempt_started_at=NULL, heartbeat_at=NULL, updated_at=? "
               "WHERE id=? AND status='failed'", (time.time(), jid))
+
+
+def rerun(jid: int, conn=None) -> bool:
+    """Re-run a completed/degraded/failed job with AI: remove `raw_degraded.json`, `record.json`,
+    `verifier.json`, and `defer.json` (keeping `input.*` and `ocr.pkl`) and requeue."""
+    d = job_dir(jid)
+    for fname in ("raw_degraded.json", "record.json", "verifier.json", "defer.json"):
+        p = d / fname
+        if p.exists():
+            p.unlink(missing_ok=True)
+    c = conn or opsdb.connect()
+    cur = c.execute(
+        "UPDATE jobs SET status='queued', stage='queued', attempts=0, next_attempt_at=NULL, "
+        "error_kind=NULL, last_error=NULL, attempt_started_at=NULL, heartbeat_at=NULL, "
+        "completed_at=NULL, updated_at=? WHERE id=?",
+        (time.time(), jid),
+    )
+    return cur.rowcount > 0
+
+
+def _first_deferral_at(d: Path) -> float | None:
+    f = d / "defer.json"
+    if not f.exists():
+        return None
+    try:
+        return float(json.loads(f.read_text(encoding="utf-8")).get("first_at"))
+    except Exception:
+        return None
+
+
+def _record_deferral(d: Path, now: float) -> float:
+    existing = _first_deferral_at(d)
+    if existing is not None:
+        return existing
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "defer.json").write_text(json.dumps({"first_at": now}), encoding="utf-8")
+    return now
+
+
+def _clear_deferral(d: Path) -> None:
+    p = d / "defer.json"
+    if p.exists():
+        p.unlink(missing_ok=True)
 
 
 def retry_now(jid: int, conn=None) -> bool:
@@ -269,31 +314,60 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
             stage("ocr")
             ocr = ocr_mod.run_ocr(img, langs=tuple(opt.get("langs") or ocr_mod.DEFAULT_LANGS))
             f_ocr.write_bytes(pickle.dumps(ocr))
-        # 2. extraction (model call) - checkpoint
+        # 2. extraction (model call) - checkpoint (or degraded OCR-only checkpoint)
         check_active()
         f_raw = d / "raw.json"
+        f_deg = d / "raw_degraded.json"
+        degraded = False
         if f_raw.exists():
             rj = json.loads(f_raw.read_text(encoding="utf-8"))
+        elif f_deg.exists():
+            rj = json.loads(f_deg.read_text(encoding="utf-8"))
+            degraded = True
         elif opt.get("raw_cache") and Path(opt["raw_cache"]).exists():
             cached = json.loads(Path(opt["raw_cache"]).read_text(encoding="utf-8"))
-            rj = {"raw": cached["raw"], "model": cached.get("model", "?") + " (cached)", "seconds": 0}
+            rj = {"raw": cached["raw"], "model": cached.get("model", "?") + " (cached)",
+                  "seconds": 0, "validated": True}
             f_raw.write_text(json.dumps(rj, ensure_ascii=False), encoding="utf-8")
         else:
             stage("extract")
-            run = extract(img, ocr, client=get_client())
-            rj = {"raw": run.raw.model_dump(), "model": run.model, "seconds": run.seconds,
-                  "tokens_in": run.tokens_in, "tokens_out": run.tokens_out}
-            f_raw.write_text(json.dumps(rj, ensure_ascii=False), encoding="utf-8")
+            try:
+                run = extract(img, ocr, client=get_client())
+                rj = {"raw": run.raw.model_dump(), "model": run.model, "seconds": run.seconds,
+                      "tokens_in": run.tokens_in, "tokens_out": run.tokens_out,
+                      "validated": bool(getattr(run, "validated", True)),
+                      "provider": getattr(run, "provider", "")}
+                f_raw.write_text(json.dumps(rj, ensure_ascii=False), encoding="utf-8")
+                _clear_deferral(d)
+            except ProviderError as e:
+                if readonly:
+                    raise
+                now = time.time()
+                first_def = _first_deferral_at(d)
+                defer_age = (now - first_def) if first_def is not None else 0.0
+                can_defer = (e.retry_after_s is not None and e.retry_after_s <= DEFERRAL_WINDOW_S
+                             and defer_age < DEFERRAL_WINDOW_S)
+                if can_defer:
+                    _record_deferral(d, now)
+                    raise
+                # Nothing will reopen within 10 min, or deferral cap reached -> OCR-only fallback
+                deg_raw = extract_from_ocr(ocr)
+                rj = {"raw": deg_raw.model_dump(), "model": "ocr-fallback", "seconds": 0,
+                      "degraded": True, "validated": False, "last_error": str(e)[:MAX_LAST_ERROR_CHARS]}
+                f_deg.write_text(json.dumps(rj, ensure_ascii=False), encoding="utf-8")
+                _clear_deferral(d)
+                degraded = True
         raw = RawExtraction.model_validate(rj["raw"])
-        # 3. independent verifier (model call) - checkpoint. A transient failure retries the job
-        #    (extraction is not repeated); on the final attempt the record is made without it,
-        #    exactly as the pipeline always did (the record notes it, validation is stricter).
+        # 3. independent verifier (model call) - checkpoint. Skipped for degraded OCR jobs and
+        #    when verification is disabled via env / providers.json.
         check_active()
         f_ver = d / "verifier.json"
         ver, models = None, [rj["model"]]
-        want_verifier = opt.get("verifier", True) and not verification_disabled()
+        want_verifier = (not degraded) and opt.get("verifier", True) and not verification_disabled()
         if f_ver.exists():
             vj = json.loads(f_ver.read_text(encoding="utf-8"))
+        elif degraded:
+            vj = {"failed": "skipped (OCR-only fallback)"}
         elif want_verifier:
             cl = get_client()
             if not cl.cfg.verifier_model:
@@ -323,6 +397,12 @@ def run_job(job: dict, client_factory=VLMClient, conn=None, final_attempt: bool 
         from .pipeline import ocr_corpus_key
         rec = validate(raw, ocr, image=img, image_name=job["name"], verifier=ver)
         safe_link_records(rec, ocr_corpus_key(ocr))   # DB failure -> unresolved, never invented IDs
+        if degraded or rj.get("degraded"):
+            apply_degraded_review_caps(rec)
+        elif rj.get("validated") is False:
+            flag = f"unvalidated model used: {rj.get('model')} (not yet scored on held-out benchmark)"
+            if flag not in rec.record_flags:
+                rec.record_flags.insert(0, flag)
         rec.models_used = models
         rec.timings_s = {"extract": rj.get("seconds", 0)}
         check_active()
@@ -355,18 +435,34 @@ def process_next(worker: str, client_factory=VLMClient, conn=None, job_id: int |
     final = job["attempts"] >= job["max_attempts"]
     try:
         with _Heartbeat(jid):
-            run_job(job, client_factory, c, final_attempt=final)
-        if not _set(c, jid, status="completed", stage="done", last_error=None, error_kind=None,
+            out = run_job(job, client_factory, c, final_attempt=final)
+        is_degraded = (job_dir(jid) / "raw_degraded.json").exists() and not (job_dir(jid) / "raw.json").exists()
+        done_kind = "degraded" if is_degraded else None
+        done_err = DEGRADED_FLAG if is_degraded else None
+        if not _set(c, jid, status="completed", stage="done", last_error=done_err, error_kind=done_kind,
                     next_attempt_at=None, completed_at=time.time()):
             logger.info("job #%s completed in worker after status changed; preserving DB status", jid)
     except JobCancelled:
         logger.info("job #%s cancelled while processing; skipping status write", jid)
     except ProviderError as e:
         err_msg = f"attempt {job['attempts']}: {e}"[:MAX_LAST_ERROR_CHARS]
-        if e.transient and not final:
+        d = job_dir(jid)
+        first_def = _first_deferral_at(d)
+        defer_age = (time.time() - first_def) if first_def is not None else 0.0
+        # Section 5 deferral: provider reopens within 10 min -> wait without consuming an attempt
+        if (e.retry_after_s is not None and e.retry_after_s <= DEFERRAL_WINDOW_S
+                and defer_age < DEFERRAL_WINDOW_S):
+            wait = float(e.retry_after_s) + 5.0 + random.uniform(0.0, 5.0)
+            new_attempts = max(0, job["attempts"] - 1)
+            if _set(c, jid, status="retrying", attempts=new_attempts,
+                    next_attempt_at=time.time() + wait,
+                    last_error=err_msg, error_kind="deferred_quota"):
+                logger.warning("job #%s deferred %.1fs waiting for quota (%s): %s",
+                               jid, wait, e.kind, err_msg)
+            else:
+                logger.info("job #%s deferred after status changed (cancelled); preserving DB status", jid)
+        elif e.transient and not final:
             wait = BACKOFF_S[min(job["attempts"] - 1, len(BACKOFF_S) - 1)]
-            if getattr(e, "retry_after_s", None):
-                wait = max(wait, min(float(e.retry_after_s), 60.0))
             if _set(c, jid, status="retrying", next_attempt_at=time.time() + wait,
                     last_error=err_msg, error_kind=e.kind):
                 logger.warning("job #%s scheduled for retry in %ss (%s): %s", jid, wait, e.kind, err_msg)

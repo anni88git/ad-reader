@@ -92,13 +92,30 @@ The OCR models and the e5 embedding model (~118 MB) download automatically on fi
 3. **Advanced settings:** Python **3.12**, and paste the secrets in TOML format:
 
 ```toml
-VLM_BACKEND = "nvidia"
-NVIDIA_API_KEY = "nvapi-..."                 # your key from build.nvidia.com
-NVIDIA_API_KEY_BACKUP = "nvapi-..."          # optional second key, used if the first is rate-limited
-NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
-NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-NVIDIA_VERIFIER_MODEL = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+ALLOW_UNVALIDATED_PROVIDERS = "1"
+DISABLE_VERIFICATION = "1"
+NVIDIA_VERIFIER_MODEL = ""
+VLM_TIMEOUT_S = "45"
+VLM_ASK_BUDGET_S = "120"
+VLM_RETRIES_PER_PROVIDER = "0"
+
+NVIDIA_API_KEY = "nvapi-..."                 # primary (testing/evaluation terms only)
+NVIDIA_API_KEY_BACKUP = "nvapi-..."          # optional second key
+GROQ_API_KEY = "gsk_..."                     # fallback: Qwen 3.8 27B (free tier, ~8k TPM)
+ZAI_API_KEY = "..."                          # optional fallback: GLM-4.6V-Flash (public ads only)
+CLOUDFLARE_API_TOKEN = "..."                 # optional fallback: Workers AI permission
+CLOUDFLARE_ACCOUNT_ID = "..."
+OPENROUTER_API_KEY = "sk-or-v1-..."          # optional fallback: free tier (50 req/day)
 ```
+
+Fallback chain order is defined in `config/providers.json` (`nvidia-trial` → `nvidia-omni` →
+`groq-fallback` → `zai-glm` → `cloudflare-scout` → `openrouter-free` → local OCR-only fallback).
+Providers without API keys are skipped automatically; unvalidated fallbacks are flagged in
+`record_flags` until scored on `set50`. If all AI providers are temporarily unavailable or
+rate-limited, jobs defer cleanly for up to 10 minutes before completing with a review-only
+OCR fallback (`raw_degraded.json`, with a **Re-run with AI** button). Run
+`python scripts/probe_providers.py` to test configured providers against one English and one
+Hindi ad before deploying.
 
 Notes: the app starts its own background worker and warms up the models after each start; OCR models download into
 a writable cache (`~/.cache/adreader/rapidocr_models`, override with `ADREADER_OCR_MODEL_DIR`); storage is not
